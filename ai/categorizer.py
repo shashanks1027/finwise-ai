@@ -24,7 +24,7 @@ import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedGroupKFold, cross_val_score, train_test_split
 from sklearn.pipeline import Pipeline
 
 SEED = 42
@@ -99,6 +99,19 @@ def train_categorizer(csv_path=TRAINING_CSV):
     }
 
 
+def unseen_merchant_scores():
+    """Evaluate the synthetic data with original merchant identities held out by fold."""
+    from data.generate_data import build_training_data
+
+    data = build_training_data(with_merchant=True)
+    if not data.drop(columns="merchant_id").equals(pd.read_csv(TRAINING_CSV)):
+        return None  # A custom training file does not have the generator's merchant IDs.
+    x, y, groups = data["description"], data["category"], data["merchant_id"]
+    cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=SEED)
+    splits = list(cv.split(x, y, groups))
+    return cross_val_score(build_pipeline(), x, y, cv=splits)
+
+
 def predict_categories(model, descriptions, types=None):
     """Predict a category and a confidence (0 to 1) for each description.
 
@@ -118,10 +131,13 @@ def predict_categories(model, descriptions, types=None):
     })
 
 
-def top_predictions(model, description, k=3):
+def top_predictions(model, description, k=3, kind=None):
     """Return the k most likely categories for one description as (category, probability) pairs."""
     probabilities = model.predict_proba([description])[0]
-    order = probabilities.argsort()[::-1][:k]
+    order = probabilities.argsort()[::-1]
+    if kind is not None:
+        order = order[np.isin(model.classes_[order], INCOME_CATEGORIES) == (kind == "income")]
+    order = order[:k]
     return [(model.classes_[i], float(probabilities[i])) for i in order]
 
 

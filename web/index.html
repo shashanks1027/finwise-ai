@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en" data-type="software" data-radius="sharp">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="page-type" content="software" />
+    <meta name="site-kind" content="software" />
+    <meta name="theme-color" content="#1a4be0" />
+    <meta
+      name="description"
+      content="Track income, review spending by category and forecast next month's expenses in rupees. Your personal transactions stay in this browser tab."
+    />
+    <meta property="og:title" content="FinWise · Personal finance" />
+    <meta
+      property="og:description"
+      content="A personal ledger with spending trends and monthly forecasts."
+    />
+    <title>FinWise · Personal finance</title>
+    <link rel="icon" href="./mark.svg" type="image/svg+xml" />
+    <link rel="preload" href="./assets/onest.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="./main.css" />
+    <script src="./assets/papaparse.min.js" defer></script>
+    <script type="module" src="./app.mjs"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap topbar">
+        <a class="skip" href="#top">Skip to content</a>
+        <a class="brand" href="#overview"><img src="./mark.svg" alt="" width="32" height="32" />FinWise</a>
+        <nav aria-label="Primary"></nav>
+        <div class="tools"></div>
+      </div>
+    </header>
+    <main id="top" class="wrap" tabindex="-1" data-enter>
+      <p role="status">Loading your ledger…</p>
+    </main>
+    <footer class="wrap">
+      <span>Your entries stay in this tab. Export a CSV before closing it.</span
+      ><button data-action="model">About the model</button>
+    </footer>
+    <dialog aria-labelledby="modal-title"></dialog>
+    <div id="notice" role="status"></div>
+  </body>
+</html>

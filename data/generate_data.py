@@ -312,9 +312,9 @@ def build_transactions(seed=SEED):
 # ---------------------------------------------------------------------------
 # training_data.csv
 # ---------------------------------------------------------------------------
-def training_description(rng, category):
+def training_description(rng, category, *, with_merchant=False):
     """One random, realistic-looking description for the given category."""
-    merchant = pick(rng, MERCHANTS[category])
+    original = merchant = pick(rng, MERCHANTS[category])
     if rng.random() < 0.15:
         merchant = add_typo(rng, merchant)
     detail = fill_detail(rng, pick(rng, DETAILS[category]))
@@ -325,10 +325,10 @@ def training_description(rng, category):
         text = text.lower()
     elif roll < 0.30:
         text = text.upper()
-    return text
+    return (text, original) if with_merchant else text
 
 
-def build_training_data(seed=SEED + 1, per_category=60):
+def build_training_data(seed=SEED + 1, per_category=60, *, with_merchant=False):
     """Build `per_category` distinct labelled descriptions for every category.
 
     Two descriptions that differ only in numbers or punctuation (for example
@@ -342,12 +342,14 @@ def build_training_data(seed=SEED + 1, per_category=60):
         tries = 0
         while len(seen_keys) < per_category and tries < per_category * 100:
             tries += 1
-            text = training_description(rng, category)
+            text, merchant = training_description(rng, category, with_merchant=True)
             key = re.sub(r"[^a-z]+", " ", text.lower()).strip()
             if key not in seen_keys:
                 seen_keys.add(key)
-                rows.append((text, category))
-    df = pd.DataFrame(rows, columns=["description", "category"])
+                rows.append((text, category, merchant))
+    df = pd.DataFrame(rows, columns=["description", "category", "merchant_id"])
+    if not with_merchant:
+        df = df.drop(columns="merchant_id")
     return df.iloc[rng.permutation(len(df))].reset_index(drop=True)
 
 

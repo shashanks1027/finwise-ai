@@ -5,14 +5,34 @@ flags unusual spending, forecasts next month's spending and gives personalised s
 Sample data (6 months of an Indian user's transactions, in ₹) loads automatically, so the app works
 straight away. It runs fully offline and needs no API keys.
 
-## Requirements
+## Web app
+
+[Open FinWise](https://shashanks1027.github.io/finwise-ai/) or run the web build locally. The web UI has four views for the overview, transactions, insights and forecasts. Select a transaction to edit or delete it. The ledger menu lets you start fresh, undo the previous change, export or restore the demo.
+
+Personal entries stay in browser session storage. The app sends no financial entries to a server. A CSV export includes the entire ledger. Save one before closing the tab or clearing site data.
+
+Both versions use the same synthetic sample data and fitted TF-IDF classifier. The complete demo uses Python-generated Isolation Forest flags and backtest results. The web app uses a three-times-median rule for edited ledgers and custom date ranges, with at least five category payments. For the full Isolation Forest and recommendation engine on your data, use the Streamlit app below.
+
+After installing the dependencies, run the following from the repository root with Python 3.12 and Node 22 or newer.
+
+```bash
+python web/build.py
+node --test tests/web.test.mjs
+python -m http.server 8000 --bind 127.0.0.1 --directory dist
+```
+
+Open [localhost:8000](http://localhost:8000). Pushes to `main` run the Python and JavaScript tests and build the GitHub Pages artifact. Only generated `dist/` files are deployed. The builder checks both CSVs against the seeded demo generator. Never commit personal ledgers to this repository.
+
+The web build includes Onest and JetBrains Mono via Fontsource, Lucide icons and Papa Parse. Licenses are in `web/assets/`.
+
+## Streamlit requirements
 
 - Python 3.10 or newer
 - The five packages in `requirements.txt`: streamlit, pandas, numpy, scikit-learn, plotly
 
 ## Setup
 
-Open a terminal in the `finwise-ai` folder.
+Open a terminal in the folder containing `app.py`. The verified environment uses Python 3.12 on Windows.
 
 ```bash
 python -m venv .venv
@@ -30,11 +50,14 @@ Install the packages:
 pip install -r requirements.txt
 ```
 
+For the versions tested on Windows with Python 3.12, use `python -m pip install -r requirements.txt -c requirements-windows-py312.txt` in the virtual environment. This selects scikit-learn 1.7.2 and Streamlit 1.69.0.
+
 ## Run
 
 ```bash
 python data/generate_data.py   # (optional) rebuild the sample CSVs - same files every time
 python smoke_test.py           # trains every model and checks the outputs (prints the accuracy)
+python -m unittest discover -s tests   # forecasting, CSV and Streamlit page tests
 streamlit run app.py           # opens the app at http://localhost:8501
 ```
 
@@ -54,7 +77,14 @@ On Windows without activating the environment you can call it directly, e.g.
 | Recommendations | 5–8 tips with rupee amounts, the 50/30/20 check and detected subscriptions |
 | AI Model | Test accuracy, confusion matrix and mistakes of the categoriser |
 
-Use **Reset to sample data** in the sidebar to undo added or uploaded rows.
+## Working with your own data
+
+- In **Add Transaction**, select **Start a personal ledger** to begin without the demo rows. The type limits which categories are offered.
+- In **Upload CSV**, review rejected rows, edit predicted categories and decide whether to keep possible duplicates. Rejected rows require an explicit skip. Replacement is the default while only demo data is loaded.
+- **Undo last change** reverses one addition, import or reset. The ledger only lasts for the current session. Use **Export ledger CSV** before leaving and upload the file to restore it. Export prefixes descriptions starting with spreadsheet formula characters with an apostrophe.
+- If a statement ends mid-month, uncheck the final month in the analysis sidebar. Gaps between months count as zero spending. The Dashboard still shows the entire ledger.
+- The forecast excludes unusual payments when fitting each model. Actuals and test targets include every expense. Percentage errors omit zero-spend months.
+- The AI Model page compares random holdout accuracy with a five-fold evaluation on merchants absent from training. Both use synthetic data.
 
 ## CSV format for uploads
 
@@ -65,9 +95,9 @@ date,description,amount,type,category
 ```
 
 - `date`: `2026-10-31` or `31/10/2026`
-- `amount`: a number (negative values are turned positive)
+- `amount`: a finite, nonzero number (negative values are turned positive)
 - `type`: `income` or `expense` (`credit` / `debit` also work)
-- `category`: optional - leave it empty and the AI fills it in
+- `category`: optional. Leave it empty for AI or use a category listed in Add Transaction for that type
 
 The Upload page has a button that downloads an example file in this format.
 
@@ -80,15 +110,17 @@ finwise-ai/
 │   ├── categorizer.py      TF-IDF + Logistic Regression on descriptions
 │   ├── anomaly.py          Isolation Forest for unusual expenses
 │   ├── forecast.py         Linear Regression next-month forecast per category
+│   ├── transactions.py     import validation, duplicate checks and CSV export
 │   └── recommender.py      spending analysis + personalised savings tips
 ├── data/
 │   ├── generate_data.py    deterministic sample-data generator (seed 42)
 │   ├── transactions.csv    435 demo transactions, May–Oct 2026
 │   └── training_data.csv   720 labelled descriptions for the categoriser
+├── tests/                  regression tests and Streamlit AppTest flows
 ├── smoke_test.py           end-to-end checks of every AI module
 ├── requirements.txt
 ├── README.md
 └── REPORT.md               project report
 ```
 
-All randomness uses fixed seeds, so the data, the models and every number are the same on every run.
+Random seeds are fixed. Model scores can vary with package versions.

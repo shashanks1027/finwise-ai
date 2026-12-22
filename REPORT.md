@@ -49,7 +49,7 @@ The project was built with **Claude Code**, an AI coding assistant, working insi
   - An uploaded expense could be given an income category ("Salary"); predictions now respect the row's type.
   - Subscription detection allowed 15% price variation, so random cinema tickets counted as subscriptions; it now allows 5%.
   - One tip called a category "rising" while its latest month was lower than its first.
-- **Testing.** `smoke_test.py` runs 26 automated checks:
+- **Testing.** `smoke_test.py` runs 28 automated checks:
   - the data is reproducible and accuracy is at least 85%;
   - every anomaly has a reason and every tip quotes a rupee amount;
   - CSV uploads are read and categorised.
@@ -63,16 +63,16 @@ The student reviewed the code, ran every command and is responsible for explaini
 
 ### 5.1 Transaction categoriser: TF-IDF + Logistic Regression (`ai/categorizer.py`)
 
-- **Input → output:** a description → one of 12 categories, with a confidence from 0 to 1. The top 3 categories update live as the user types.
+- **Input → output:** a description → one of 12 categories, with a confidence from 0 to 1. Up to three compatible categories update live as the user types.
 - **How it works:**
   - Text is lower-cased and numbers are removed.
   - **TF-IDF** converts overlapping 2–4 letter pieces (character n-grams) into numbers, down-weighting pieces that appear everywhere, such as "upi".
   - **Logistic Regression** learns how strongly each piece points to each category, and its highest probability is the confidence.
   - For uploaded rows the model only chooses categories that match the type (an expense never becomes "Salary").
-- **Why:** it is fast, works with little data, gives real probabilities and is easy to inspect. Character n-grams handle capitals and typos ("SWIGGY", "Swigy"). In 5-fold cross-validation they scored **96.9%**, against **91.7%** for word n-grams.
+- **Why:** it is fast, works with little data, gives real probabilities and is easy to inspect. Character n-grams handle capitals and typos ("SWIGGY", "Swigy"). In 5-fold cross-validation they scored **96.9%**, against **91.7%** for word n-grams. Holding out entire merchants yielded **67.9%** across five folds.
 - **Results:**
   - **96.5%** accuracy on 144 held-out descriptions (576 used for training), with a macro F1 of **0.965**;
-  - **95.6%** on the 435 demo transactions, which were never used for training;
+  - **95.6%** on the 435 demo transactions, of which 73 match a normalized training description;
   - 8 of 8 brand-new phrases correct.
 
 ### 5.2 Anomaly detector: Isolation Forest (`ai/anomaly.py`)
@@ -88,7 +88,7 @@ The student reviewed the code, ran every command and is responsible for explaini
 
 - **Input → output:** month number (0, 1, 2, …) → that month's total for one category. The line is extended one month ahead, and its slope is the trend in ₹ per month. Anomalies are removed first so a one-off purchase does not bend the line.
 - **Why:** with six monthly points, a straight line is the simplest model that still shows direction.
-- **Results:** the November 2026 forecast is **₹58,746**. Food & Dining is rising by about ₹581 a month. In a rolling test, each of the last three months was hidden and then predicted. The mean error on total spend was **12.3%** for Linear Regression and **5.6%** for a plain average of earlier months. With little history the line overreacts to noisy months (Section 13).
+- **Results:** the November 2026 forecast is **₹58,746**. Food & Dining is rising by about ₹581 a month. For each of the last three months, anomaly detection and training used only earlier rows. Actual totals included all expenses. The mean error on total spend was **20.8%** for Linear Regression and **16.0%** for a plain average of earlier months. With little history the line overreacts to noisy months (Section 13).
 
 ### 5.4 Recommendation engine (`ai/recommender.py`)
 
@@ -166,7 +166,7 @@ There is no database, login or internet access.
 
 ## 10. Results
 
-All figures come from `python smoke_test.py` (26/26 checks passed).
+All figures come from `python smoke_test.py` (28/28 checks passed).
 
 | Measure | Result |
 |---|---|
@@ -177,7 +177,7 @@ All figures come from `python smoke_test.py` (26/26 checks passed).
 | Categoriser accuracy on demo transactions | 95.6% |
 | Anomalies | 9 of 421 flagged; 7 of 7 planted caught |
 | Forecast for November 2026 | ₹58,746 |
-| Forecast backtest, mean error over 3 months | Linear Regression 12.3%; average baseline 5.6% |
+| Forecast backtest, mean error over 3 months | Linear Regression 20.8%; average baseline 16.0% |
 | Recommendations generated | 8 |
 
 Example tips:
@@ -221,7 +221,7 @@ Typical test mistakes are understandable. "swiggy intamart", a grocery app, was 
 - **Unknown merchants:** the model is unsure about merchants it has never seen. For example, it guesses "Chai Point" as Transfers with only 12% confidence, so the user must correct it.
 - **Forecast:** with six months of history, Linear Regression is less accurate on totals than a plain average, so it is mainly useful for showing direction.
 - **Overlapping tips:** the tips are hand-written rules and their savings overlap, so they should not be added together.
-- **No storage:** added data lasts only for the browser session.
+- **No storage:** added data lasts only for the browser session. CSV export and import allow a manual backup.
 
 **Future scope**
 

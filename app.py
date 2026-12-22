@@ -14,6 +14,7 @@ Where the AI lives (all in the ai/ folder):
   * recommender.py - spending analysis + rule-based savings tips built on the models above
 """
 
+from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
@@ -22,8 +23,9 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from ai.anomaly import CONTAMINATION, detect_anomalies
-from ai.categorizer import accuracy_on, categorize_missing, top_predictions, train_categorizer
+from ai.transactions import CATEGORIES, duplicate_mask, export_csv, read_upload, validate_transactions
+from ai.anomaly import CONTAMINATION, MIN_EXPENSES, detect_anomalies
+from ai.categorizer import accuracy_on, categorize_missing, top_predictions, train_categorizer, unseen_merchant_scores
 from ai.forecast import backtest, forecast_next_month, monthly_totals
 from ai.recommender import (INCOME_CATEGORIES, NEEDS, WANTS, category_totals, detect_subscriptions,
                             format_inr, generate_recommendations, month_over_month, monthly_summary,
@@ -84,7 +86,7 @@ def get_categorizer():
     return result
 
 
-@st.cache_data
+@st.cache_data(scope="session", max_entries=2)
 def find_anomalies(df):
     """Isolation Forest results for the current data (re-run only when the data changes)."""
     return detect_anomalies(df)
@@ -97,10 +99,28 @@ def get_transactions():
     return st.session_state.transactions
 
 
-def add_transactions(new_rows):
-    """Append rows to this session's transactions, keeping them in date order."""
-    combined = pd.concat([get_transactions(), new_rows[COLUMNS]], ignore_index=True)
-    st.session_state.transactions = combined.sort_values("date", kind="mergesort").reset_index(drop=True)
+def commit_transactions(rows, *, replace=False, file_key=None):
+    """Keep one reversible change and its corresponding import history per session."""
+    state = st.session_state
+    current = get_transactions()
+    used = state.get("used_uploads", set())
+    combined = rows[COLUMNS] if replace else pd.concat([current, rows[COLUMNS]], ignore_index=True)
+    updated = combined.sort_values("date", kind="stable").reset_index(drop=True)
+    state.undo_ledger = (current, used)
+    state.transactions = updated
+    state.used_uploads = (set() if replace else used) | ({file_key} if file_key else set())
+
+
+def undo_change():
+    state = st.session_state
+    state.transactions, state.used_uploads = state.pop("undo_ledger")
+
+
+def has_expenses(df):
+    if df["type"].eq("expense").any():
+        return True
+    st.info("Add an expense in the selected period to see spending analysis.")
+    return False
 
 
 def anomaly_index(df):
@@ -121,8 +141,11 @@ def page_dashboard(df):
     c1.metric("Total income", format_inr(totals["income"]), border=True)
     c2.metric("Total expenses", format_inr(totals["expense"]), border=True)
     c3.metric("Savings", format_inr(totals["savings"]), border=True)
-    c4.metric("Savings rate", f"{totals['savings_rate']:.1f}%", border=True,
-              delta=f"{totals['savings_rate'] - 20:+.1f} pts vs 20% target")
+    if totals["income"] > 0:
+        c4.metric("Savings rate", f"{totals['savings_rate']:.1f}%", border=True,
+                  delta=f"{totals['savings_rate'] - 20:+.1f} pts vs 20% target")
+    else:
+        c4.metric("Savings rate", "N/A", border=True, help="No income recorded.")
 
     left, right = st.columns([3, 2])
     monthly = monthly_summary(df)
@@ -139,68 +162,92 @@ def page_dashboard(df):
     pie.update_traces(textposition="inside", textinfo="percent+label")
     pie.update_layout(showlegend=False, margin=dict(t=10))
     right.subheader("Where the money goes")
-    right.plotly_chart(pie)
+    if totals["expense"]:
+        right.plotly_chart(pie)
+    else:
+        right.info("No expenses recorded yet.")
 
     st.subheader("All transactions")
     st.dataframe(df.sort_values("date", ascending=False), hide_index=True, column_config=TABLE_COLUMNS)
 
 
-def save_new_transaction(suggested, confidence, category_key, type_key):
-    """Button callback for the Add Transaction page: check the inputs and add the row."""
+def choose_type():
+    st.session_state.type_overridden = True
+    st.session_state.category_overridden = False
+
+
+def choose_category():
+    st.session_state.type_overridden = True
+    st.session_state.category_overridden = True
+
+
+def save_new_transaction(suggested, confidence):
     state = st.session_state
-    description = state.get("new_description", "").strip()
-    if not description or state.new_amount <= 0:
-        state.add_message = ("error", "Please enter a description and an amount above ₹0.")
+    description = state.new_description.strip()
+    category = state.new_category
+    if state.new_amount <= 0 or not category:
+        state.add_message = ("error", "Choose a category and an amount above ₹0.")
         return
-    category = state[category_key]
+    try:
+        row = prepare_transactions(pd.DataFrame([{
+            "date": state.new_date, "description": description, "amount": state.new_amount,
+            "type": state.new_type, "category": category,
+        }]))
+    except ValueError as error:
+        state.add_message = ("error", str(error))
+        return
     used_ai = category == suggested
-    row = pd.DataFrame([{
-        "date": pd.Timestamp(state.new_date), "description": description, "amount": float(state.new_amount),
-        "type": state[type_key], "category": category,
-        "source": "Added - AI category" if used_ai else "Added - category changed by you",
-        "confidence": confidence if used_ai else np.nan,
-    }])
-    add_transactions(row)
-    state.add_message = ("success", f"Added \"{description}\" ({format_inr(state.new_amount)}) as {category}.")
+    row["source"] = "Added - AI category" if used_ai else "Added - category changed by you"
+    row["confidence"] = confidence if used_ai else np.nan
+    replace_demo = state.get("start_fresh", False) and get_transactions()["source"].eq("Sample data").all()
+    commit_transactions(row, replace=replace_demo)
+    state.add_message = ("success", f"Added {format_inr(state.new_amount)} as {category}.")
     state.new_description = ""
+    state.new_amount = 0.0
+    state.type_overridden = state.category_overridden = False
 
 
 def page_add_transaction(df, categorizer):
-    """Feature 3: the category is predicted live while the user types; the user can override it."""
     st.title("➕ Add a transaction")
-    st.caption("Start typing a description - the AI suggests a category as you type.")
-    if "add_message" in st.session_state:
-        kind, text = st.session_state.pop("add_message")
+    state = st.session_state
+    if "add_message" in state:
+        kind, text = state.pop("add_message")
         (st.success if kind == "success" else st.error)(text)
 
+    if df["source"].eq("Sample data").all():
+        st.checkbox("Start a personal ledger with this entry and remove sample rows", key="start_fresh")
     model = categorizer["model"]
-    categories = sorted(model.classes_)
     description = st.text_input("Description", key="new_description", live=True,
-                                placeholder="e.g. Swiggy order, Uber to office, Netflix subscription")
-    suggested, confidence = None, np.nan
-    if description.strip():
-        top3 = top_predictions(model, description)
-        suggested, confidence = top3[0]
-        st.info(f"🤖 AI suggestion: **{suggested}** - {confidence:.0%} confident")
-        chart = pd.DataFrame(top3, columns=["category", "probability"])
-        fig = px.bar(chart, x="probability", y="category", orientation="h", text_auto=".0%", range_x=[0, 1])
-        fig.update_layout(height=180, margin=dict(t=10, b=10), yaxis=dict(autorange="reversed", title=""),
-                          xaxis=dict(title="Probability for the top 3 categories", tickformat=".0%"))
-        st.plotly_chart(fig)
-        if confidence < 0.5:
-            st.warning("The model is not sure about this one - please check the category below.")
+                                placeholder="e.g. Swiggy order, Uber to office, Netflix subscription").strip()
+    if "new_type" not in state:
+        state.type_overridden = state.category_overridden = False
+    if not state.get("type_overridden"):
+        best = top_predictions(model, description, k=1)[0][0] if description else None
+        state.new_type = "income" if best in INCOME_CATEGORIES else "expense"
 
     col1, col2, col3 = st.columns(3)
-    col1.date_input("Date", value=df["date"].max().date(), key="new_date")
+    col1.date_input("Date", value="today" if state.get("start_fresh") else df["date"].max().date(), key="new_date")
     col2.number_input("Amount (₹)", min_value=0.0, step=10.0, key="new_amount")
-    default_type = "income" if suggested in INCOME_CATEGORIES else "expense"
-    type_key = f"new_type_{default_type}"  # a new key when the suggestion changes resets the default
-    col3.selectbox("Type", ["expense", "income"], index=["expense", "income"].index(default_type), key=type_key)
-    category_key = f"new_category_{suggested}"
-    st.selectbox("Category (change it if the AI got it wrong)", categories, key=category_key,
-                 index=categories.index(suggested) if suggested else 0)
+    kind = col3.selectbox("Type", ["expense", "income"], key="new_type", on_change=choose_type)
+    suggested, confidence = None, np.nan
+    if description:
+        top = top_predictions(model, description, kind=kind)
+        suggested, confidence = top[0]
+        st.info(f"AI suggestion · **{suggested}** · {confidence:.0%} confidence")
+        chart = pd.DataFrame(top, columns=["category", "probability"])
+        fig = px.bar(chart, x="probability", y="category", orientation="h", text_auto=".0%", range_x=[0, 1])
+        fig.update_layout(height=180, margin=dict(t=10, b=10), yaxis=dict(autorange="reversed", title=""),
+                          xaxis=dict(title="Category probabilities", tickformat=".0%"))
+        st.plotly_chart(fig)
+        if confidence < 0.5:
+            st.warning("Low confidence. Check the type and category before saving.")
+
+    options = CATEGORIES[kind]
+    if not state.get("category_overridden") or state.get("new_category") not in options:
+        state.new_category = suggested or options[0]
+    st.selectbox("Category", options, key="new_category", on_change=choose_category)
     st.button("Add transaction", type="primary", on_click=save_new_transaction,
-              args=(suggested, confidence, category_key, type_key), disabled=not description.strip())
+              args=(suggested, confidence), disabled=not description)
 
     added = df[df["source"].str.startswith("Added")]
     if not added.empty:
@@ -209,44 +256,84 @@ def page_add_transaction(df, categorizer):
 
 
 def page_upload(categorizer):
-    """Feature 4: upload a CSV; rows without a category are categorised by the model."""
     st.title("📤 Upload your own CSV")
-    st.markdown("Use the same columns as the sample data: **date, description, amount, type, category**.  \n"
-                "`category` can be left empty - the AI fills it in. Dates may be `2026-10-31` or `31/10/2026`; "
-                "`type` is `income` or `expense` (`credit` / `debit` also work).")
-    st.download_button("Download an example CSV (categories left blank)", EXAMPLE_UPLOAD,
-                       file_name="example_upload.csv", mime="text/csv")
+    st.markdown("Use **date, description, amount, type** and optionally **category**. "
+                "Dates may be `2026-10-31` or `31/10/2026`. Use income or expense, credit or debit. "
+                "The type sets the direction, so negative amounts become positive. Leave categories blank for AI.")
+    st.download_button("Download an example CSV", EXAMPLE_UPLOAD, file_name="example_upload.csv", mime="text/csv")
     file = st.file_uploader("Choose a CSV file", type="csv")
     if file is None:
         return
-    try:
-        cleaned = prepare_transactions(pd.read_csv(file))
-    except Exception as error:  # a broken file should show a message, not crash the app
-        st.error(f"Could not read this file: {error}")
+    content = file.getvalue()
+    file_key = sha256(content).hexdigest()
+    if file_key in st.session_state.get("used_uploads", set()):
+        st.info("This CSV is already in the ledger. Open Dashboard to see the results.")
         return
+    try:
+        cleaned, rejected = validate_transactions(read_upload(content))
+    except ValueError as error:
+        st.error(f"Could not read this file. {error}")
+        return
+    st.subheader(f"{len(cleaned)} valid · {len(rejected)} rejected")
+    approved = True
+    if not rejected.empty:
+        st.error("Correct these rows in the file or explicitly skip them. Row 1 is the header.")
+        st.dataframe(rejected, hide_index=True)
+        if cleaned.empty:
+            return
+        approved = st.checkbox("Skip rejected rows and import only valid rows", key=f"skip_{file_key}")
     if cleaned.empty:
-        st.error("No valid rows found - check the date and amount columns.")
+        st.info("The file has no transactions.")
         return
 
     result = categorize_missing(categorizer["model"], cleaned)
-    n_ai = int((result["categorized_by"] == "AI").sum())
-    st.success(f"Read {len(result)} rows. The AI categorised the {n_ai} rows that had no category.")
-    st.dataframe(result[["date", "description", "amount", "type", "category", "categorized_by", "confidence"]],
-                 hide_index=True, column_config={**TABLE_COLUMNS, "categorized_by": "Categorised by"})
+    uncertain = result["confidence"].lt(0.5)
+    if uncertain.any():
+        st.warning(f"Review {uncertain.sum()} suggestions below 50% confidence. Click a category to correct it.")
+    else:
+        st.caption("Click a category to correct it before importing.")
+    categories = sorted(categorizer["labels"])
+    preview = st.data_editor(
+        result, hide_index=True, key=f"preview_{file_key}", disabled=[c for c in result if c != "category"],
+        column_config={**TABLE_COLUMNS, "categorized_by": "Original source",
+                       "category": st.column_config.SelectboxColumn("Category", options=categories, required=True)})
+    changed = preview["category"].ne(result["category"])
+    if changed.any():
+        preview.loc[changed, "confidence"] = np.nan
+        preview.loc[changed, "categorized_by"] = "Edited"
+        _, conflicts = validate_transactions(preview)
+        if not conflicts.empty:
+            st.error("Choose income categories for income and expense categories for expenses.")
+            st.dataframe(conflicts.drop(columns="row"), hide_index=True)
+            return
 
-    used = st.session_state.setdefault("used_uploads", set())
-    if file.file_id in used:
-        st.info("This file has already been added. Open the other pages to see the results.")
+    current = get_transactions()
+    demo = current["source"].eq("Sample data").all()
+    mode = st.radio("How should we import these rows?", ["Replace current data", "Append to current data"],
+                    index=0 if demo else 1, horizontal=True, key=f"mode_{file_key}")
+    replace = mode.startswith("Replace")
+    if replace:
+        st.caption(f"This will replace all {len(current)} current rows. You can undo the import in the sidebar.")
+    elif current["source"].eq("Sample data").any():
+        st.warning("This combines your entries with sample data.")
+    duplicates = duplicate_mask(current.iloc[:0] if replace else current, preview)
+    if duplicates.any():
+        st.warning("Possible duplicates match the date, description, amount and type of an earlier row.")
+        st.dataframe(preview.loc[duplicates], hide_index=True)
+        action = st.radio("Possible duplicates", ["Skip matches", "Keep all"], horizontal=True,
+                          key=f"duplicates_{file_key}_{replace}")
+        if action == "Skip matches":
+            preview = preview.loc[~duplicates].copy()
+    if preview.empty:
+        st.info("No rows to import.")
         return
-    mode = st.radio("What should happen to these rows?",
-                    ["Add them to the current data", "Replace the current data with them"], horizontal=True)
-    if st.button("Use this data", type="primary"):
-        rows = result.assign(source=np.where(result["categorized_by"] == "AI", "Uploaded - AI category", "Uploaded"))
-        if mode.startswith("Replace"):
-            st.session_state.transactions = rows[COLUMNS].reset_index(drop=True)
-        else:
-            add_transactions(rows)
-        used.add(file.file_id)
+    totals = overall_totals(preview)
+    st.write(f"Importing {len(preview)} rows · {format_inr(totals['income'])} income · "
+             f"{format_inr(totals['expense'])} expenses")
+    if st.button("Use this data", type="primary", disabled=not approved):
+        preview["source"] = preview["categorized_by"].map(
+            {"AI": "Uploaded - AI category", "Given": "Uploaded", "Edited": "Uploaded - corrected"})
+        commit_transactions(preview, replace=replace, file_key=file_key)
         st.rerun()
 
 
@@ -254,6 +341,8 @@ def page_patterns(df):
     """Feature 5: month-over-month change, top merchants, weekday vs weekend."""
     st.title("📊 Spending patterns")
 
+    if not has_expenses(df):
+        return
     st.subheader("Month-over-month change by category")
     mom = month_over_month(df)
     if mom.empty:
@@ -315,9 +404,12 @@ def page_anomalies(df):
     scored = find_anomalies(df)
     flagged = scored[scored["is_anomaly"]].sort_values("anomaly_score", ascending=False)
     c1, c2, c3 = st.columns(3)
-    c1.metric("Expenses checked", len(scored), border=True)
+    c1.metric("Eligible expenses", len(scored), border=True)
     c2.metric("Flagged as unusual", len(flagged), border=True)
     c3.metric("Value of flagged expenses", format_inr(flagged["amount"].sum()), border=True)
+    if len(scored) < MIN_EXPENSES:
+        st.info(f"At least {MIN_EXPENSES} positive expenses are needed to check for unusual spending.")
+        return
     if flagged.empty:
         st.success("Nothing unusual found.")
     for row in flagged.itertuples():
@@ -335,28 +427,58 @@ def page_anomalies(df):
         st.plotly_chart(fig)
 
 
+@st.cache_data(scope="session", max_entries=2)
+def evaluate_forecast(df):
+    return backtest(df)
+
+
+def error_summary(test):
+    if test is None:
+        return "At least three months with sufficient expense history are needed for evaluation."
+    message = (f"Mean absolute error over {len(test)} months was "
+               f"{format_inr(test['lr_error_inr'].mean())} for linear regression and "
+               f"{format_inr(test['baseline_error_inr'].mean())} for the historical average.")
+    pct = test.loc[test["actual"] > 0]
+    if not pct.empty:
+        message += (f" Over {len(pct)} months with spending, mean percentage errors were "
+                    f"{pct['lr_error_pct'].mean():.1f}% and {pct['baseline_error_pct'].mean():.1f}% respectively.")
+    return message
+
+
 def page_forecast(df):
-    """Feature 7: next month's spend per category, next to the actuals."""
-    exclude = anomaly_index(df)
-    forecast, table, next_month = forecast_next_month(df, exclude_index=exclude)
+    if not has_expenses(df):
+        return
+    forecast, table, next_month = forecast_next_month(df, exclude_index=anomaly_index(df))
+    if table.empty:
+        st.info("No expenses remain for the model.")
+        return
+    actual = monthly_totals(df)
+    # Keep categories whose only payment was excluded visible in recorded spending.
+    display = forecast.set_index("category").reindex(
+        forecast["category"].tolist() + actual.columns.difference(forecast["category"]).tolist())
+    display["last_month"] = actual.iloc[-1]
+    display["average"] = actual.mean()
+    display = display.rename_axis("category").reset_index()
     st.title(f"🔮 Forecast for {next_month}")
-    st.caption("A Linear Regression line is fitted to each category's monthly totals and extended one month "
-               "ahead. One-off anomalies are left out so they do not bend the line.")
+    st.caption("Actuals and monthly averages include all recorded expenses. The regression excludes "
+               "unusual payments. Months without entries count as zero.")
+    if len(table) == 1:
+        st.info("With one month, the estimate repeats that month's adjusted spending.")
     last_label = table.index[-1].strftime("%b %Y")
     c1, c2, c3 = st.columns(3)
     c1.metric(f"Forecast total, {next_month}", format_inr(forecast["forecast"].sum()), border=True)
-    c2.metric(f"Actual, {last_label}", format_inr(forecast["last_month"].sum()), border=True)
-    c3.metric(f"Monthly average ({len(table)} months)", format_inr(forecast["average"].sum()), border=True)
+    c2.metric(f"Actual, {last_label}", format_inr(display["last_month"].sum()), border=True)
+    c3.metric(f"Monthly average ({len(table)} months)", format_inr(display["average"].sum()), border=True)
 
     fig = go.Figure()
-    fig.add_bar(x=forecast["category"], y=forecast["last_month"], name=f"Actual {last_label}",
+    fig.add_bar(x=display["category"], y=display["last_month"], name=f"Actual {last_label}",
                 marker_color=COLORS["savings"])
-    fig.add_bar(x=forecast["category"], y=forecast["average"], name="Actual monthly average", marker_color="#9AA5B1")
-    fig.add_bar(x=forecast["category"], y=forecast["forecast"], name=f"Forecast {next_month}",
+    fig.add_bar(x=display["category"], y=display["average"], name="Actual monthly average", marker_color="#9AA5B1")
+    fig.add_bar(x=display["category"], y=display["forecast"], name=f"Forecast {next_month}",
                 marker_color=COLORS["forecast"])
     fig.update_layout(barmode="group", yaxis_title="₹", legend=dict(orientation="h"), margin=dict(t=10))
     st.plotly_chart(fig)
-    st.dataframe(forecast, hide_index=True, column_config={
+    st.dataframe(display, hide_index=True, column_config={
         "category": "Category",
         "last_month": st.column_config.NumberColumn(f"Actual {last_label}", format="₹%.0f"),
         "average": st.column_config.NumberColumn("Monthly average", format="₹%.0f"),
@@ -370,40 +492,39 @@ def page_forecast(df):
     x = np.arange(len(months))
     trend_line = row["average"] + row["trend_per_month"] * (x - x.mean())  # the fitted regression line
     fig = go.Figure()
-    fig.add_scatter(x=months, y=table[category], name="Actual", mode="lines+markers", line_color=COLORS["savings"])
+    fig.add_scatter(x=months, y=actual[category], name="Actual", mode="lines+markers", line_color=COLORS["savings"])
     fig.add_scatter(x=months, y=trend_line, name="Regression line", mode="lines", line=dict(dash="dot", color="#9AA5B1"))
-    fig.add_scatter(x=[months[-1], next_month], y=[table[category].iloc[-1], row["forecast"]], name="Forecast",
+    fig.add_scatter(x=[months[-1], next_month], y=[actual[category].iloc[-1], row["forecast"]], name="Forecast",
                     mode="lines+markers", line=dict(dash="dash", color=COLORS["forecast"]))
     fig.update_layout(yaxis_title="₹", legend=dict(orientation="h"), margin=dict(t=10))
     st.plotly_chart(fig)
 
     st.subheader("How accurate is the forecast?")
-    test = backtest(df, exclude_index=exclude)
+    test = evaluate_forecast(df)
+    st.write(error_summary(test))
     if test is None:
-        st.info("At least three months of data are needed to test the forecast.")
         return
-    lr_error, base_error = test["lr_error_pct"].mean(), test["baseline_error_pct"].mean()
-    st.markdown(f"For each of the last {len(test)} months we trained only on the months before it and "
-                f"predicted that month's total. Mean error: **Linear Regression {lr_error:.1f}%**, "
-                f"plain average of earlier months {base_error:.1f}%.")
+    st.caption("Only earlier months are used to identify unusual expenses and fit each model. "
+               "Both predictions are scored against the full recorded total.")
     st.dataframe(test, hide_index=True, column_config={
         "month": "Month hidden from the model",
         "actual": st.column_config.NumberColumn("Actual", format="₹%.0f"),
         "linear_regression": st.column_config.NumberColumn("Linear Regression", format="₹%.0f"),
         "average_baseline": st.column_config.NumberColumn("Average baseline", format="₹%.0f"),
+        "lr_error_inr": st.column_config.NumberColumn("LR error", format="₹%.0f"),
+        "baseline_error_inr": st.column_config.NumberColumn("Average error", format="₹%.0f"),
         "lr_error_pct": st.column_config.NumberColumn("LR error", format="%.1f%%"),
         "baseline_error_pct": st.column_config.NumberColumn("Baseline error", format="%.1f%%")})
-    if base_error < lr_error:
-        st.caption("With only a few months of history a straight line reacts strongly to one noisy month, so a "
-                   "plain average is currently more accurate on totals. The regression's advantage is that it "
-                   "shows the direction of each category (the trend column); more months of data make it steadier.")
+    if test["baseline_error_inr"].mean() < test["lr_error_inr"].mean():
+        st.caption("The historical average had a smaller mean rupee error over these months.")
 
 
 def page_recommendations(df):
     """Feature 8: 5-8 personalised tips with rupee amounts."""
     st.title("💡 Personalised recommendations")
-    st.caption("Every tip is calculated from your own transactions, the AI forecast and the anomaly detector. "
-               "Biggest possible saving first.")
+    if not has_expenses(df):
+        return
+    st.caption("Estimates can overlap. Review each idea separately before comparing potential savings.")
     tips = generate_recommendations(df, find_anomalies(df))
     for i, tip in enumerate(tips, 1):
         with st.container(border=True):
@@ -413,6 +534,15 @@ def page_recommendations(df):
             if tip["monthly_saving"] > 0:
                 right.metric("Could save", f"{format_inr(tip['monthly_saving'])}/mo")
 
+    if df["type"].eq("income").any():
+        show_income_split(df)
+    else:
+        st.info("Record income to compare spending as a percentage of income.")
+
+    show_subscriptions(df)
+
+
+def show_income_split(df):
     st.subheader("50/30/20 rule")
     nws = needs_wants_savings(df)
     rule = pd.DataFrame({"bucket": ["Needs", "Wants", "Savings"] * 2,
@@ -427,11 +557,19 @@ def page_recommendations(df):
     right.markdown(f"**Needs:** {', '.join(NEEDS)}  \n**Wants:** {', '.join(WANTS)}  \n"
                    f"Average monthly income: **{format_inr(nws['income'])}**")
 
+
+
+def show_subscriptions(df):
     st.subheader("Recurring payments detected")
     st.dataframe(detect_subscriptions(df), hide_index=True, column_config={
         "name": "Name", "category": "Category", "amount": st.column_config.NumberColumn("Amount", format="₹%.0f"),
         "monthly_cost": st.column_config.NumberColumn("Cost per month", format="₹%.0f"),
         "payments": "Payments", "last_paid": st.column_config.DateColumn("Last paid", format="DD MMM YYYY")})
+
+
+@st.cache_data(show_spinner="Testing on unseen merchants...")
+def merchant_scores():
+    return unseen_merchant_scores()
 
 
 def page_model(df, categorizer):
@@ -448,6 +586,14 @@ def page_model(df, categorizer):
         "less weight to pieces that appear everywhere (like `upi`). **Logistic Regression** then learns how "
         "strongly each piece points to each category; its probability for the winning category is the "
         "confidence shown in the app. The test set is 20% of `training_data.csv` that the model never saw.")
+
+    scores = merchant_scores()
+    if scores is not None:
+        st.subheader("How well does it handle new merchants?")
+        st.metric("Unseen merchant accuracy", f"{scores.mean():.1%}")
+        st.caption("The random split can include familiar merchants. In this five-fold test, each merchant "
+                   "appears in one test fold and is excluded from that fold's training data. "
+                   "Both tests use synthetic descriptions. Real bank statements may behave differently.")
 
     st.subheader("Confusion matrix (test set)")
     labels = categorizer["labels"]
@@ -469,13 +615,11 @@ def page_model(df, categorizer):
 
     st.subheader("The other two models")
     scored = find_anomalies(df)
-    test = backtest(df, exclude_index=anomaly_index(df))
-    forecast_note = (f"Tested on the last {len(test)} months: mean error {test['lr_error_pct'].mean():.1f}% "
-                     f"(plain average: {test['baseline_error_pct'].mean():.1f}%)." if test is not None else "")
+    forecast_note = error_summary(evaluate_forecast(df))
     st.markdown(
         f"- **Isolation Forest** (Anomalies page) - features: amount ÷ your usual amount in the category, and "
         f"amount ÷ your usual amount at the merchant. Contamination {CONTAMINATION:.0%}. On the current data it "
-        f"checked {len(scored)} expenses and flagged {int(scored['is_anomaly'].sum())}.\n"
+        f"requires {MIN_EXPENSES} expenses to run. Eligible expenses {len(scored)}, flags {int(scored['is_anomaly'].sum())}.\n"
         f"- **Linear Regression** (Forecast page) - one line per category through the monthly totals, extended "
         f"one month ahead. {forecast_note}")
 
@@ -491,23 +635,45 @@ def sidebar():
     df = get_transactions()
     st.sidebar.divider()
     st.sidebar.markdown(f"**{len(df)} transactions**  \n{df['date'].min():%d %b %Y} – {df['date'].max():%d %b %Y}")
+    if df["source"].eq("Sample data").any():
+        st.sidebar.info("Sample transactions are included.")
+    st.sidebar.caption("Session only. Export your ledger before leaving.")
+    st.sidebar.download_button("Export ledger CSV", export_csv(df), "finwise.csv", "text/csv")
+    if "undo_ledger" in st.session_state:
+        st.sidebar.button("Undo last change", on_click=undo_change)
     if st.sidebar.button("Reset to sample data"):
-        for key in ["transactions", "used_uploads"]:
-            st.session_state.pop(key, None)
+        commit_transactions(load_sample_data(), replace=True)
         st.rerun()
     return page
+
+
+def analysis_period(df):
+    """Let users identify a partial last month without inferring coverage from the last payment."""
+    end = df["date"].max()
+    month = end.to_period("M")
+    key = f"complete_{month}"
+    include = st.sidebar.checkbox(f"Include {month.strftime('%b %Y')} in monthly analysis",
+                                  value=True, key=key,
+                                  help="Turn off if your final statement month is incomplete.")
+    if not include:
+        st.caption(f"Monthly analysis excludes {month.strftime('%b %Y')}. The ledger is unchanged.")
+        return df.loc[df["date"].dt.to_period("M") < month]
+    if not end.is_month_end:
+        st.sidebar.caption("If this month is incomplete, uncheck it to avoid skewing trends.")
+    return df
 
 
 def main():
     page = sidebar()
     df = get_transactions()
-    categorizer = get_categorizer()
+    if page in ("Forecast", "Spending Patterns", "AI Model", "Recommendations"):
+        df = analysis_period(df)
     if page == "Dashboard":
         page_dashboard(df)
     elif page == "Add Transaction":
-        page_add_transaction(df, categorizer)
+        page_add_transaction(df, get_categorizer())
     elif page == "Upload CSV":
-        page_upload(categorizer)
+        page_upload(get_categorizer())
     elif page == "Spending Patterns":
         page_patterns(df)
     elif page == "Anomalies":
@@ -517,7 +683,7 @@ def main():
     elif page == "Recommendations":
         page_recommendations(df)
     elif page == "AI Model":
-        page_model(df, categorizer)
+        page_model(df, get_categorizer())
 
 
 main()

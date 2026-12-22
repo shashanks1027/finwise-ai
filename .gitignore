@@ -15,3 +15,8 @@ __pycache__/
 .DS_Store
 Thumbs.db
 ~$*.docx
+
+# Web build and local design checks
+dist/
+.taste-skill/
+node_modules/

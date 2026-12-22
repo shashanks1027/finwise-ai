@@ -18,7 +18,7 @@ from sklearn.model_selection import StratifiedKFold, cross_val_score
 from sklearn.pipeline import Pipeline
 
 from ai.anomaly import CONTAMINATION, detect_anomalies
-from ai.categorizer import SEED, accuracy_on, categorize_missing, clean_text, predict_categories, train_categorizer
+from ai.categorizer import SEED, accuracy_on, categorize_missing, clean_text, predict_categories, train_categorizer, unseen_merchant_scores
 from ai.forecast import backtest, forecast_next_month
 from ai.recommender import (detect_subscriptions, generate_recommendations, month_over_month,
                             needs_wants_savings, overall_totals, prepare_transactions, top_merchants,
@@ -108,6 +108,10 @@ for name, vectorizer in [
     print(f"  5-fold CV accuracy, {name}: {scores.mean():.1%}")
 
 # ---------------------------------------------------------------------------
+grouped = unseen_merchant_scores()
+check(grouped is not None and len(grouped) == 5, "five folds evaluated with unseen merchants")
+print(f"  5-fold accuracy, held-out merchants: {grouped.mean():.1%}")
+
 section("3. Anomaly detection (Isolation Forest)")
 scored = detect_anomalies(df)
 flagged = scored[scored["is_anomaly"]].sort_values("anomaly_score", ascending=False)
@@ -133,13 +137,14 @@ for row in forecast.itertuples():
 check((forecast["forecast"] >= 0).all(), "no negative forecasts")
 check(next_month == "Nov 2026", "forecast is for the month after the data ends")
 print(f"  total forecast for {next_month}: {forecast['forecast'].sum():,.0f}")
-bt = backtest(df, exclude_index=exclude)
+bt = backtest(df)
 for row in bt.itertuples():
     print(f"     backtest {row.month}: actual {row.actual:,.0f} | LR {row.linear_regression:,.0f} "
           f"({row.lr_error_pct:.1f}% off) | average {row.average_baseline:,.0f} ({row.baseline_error_pct:.1f}% off)")
 print(f"  BACKTEST MEAN ERROR: Linear Regression {bt['lr_error_pct'].mean():.1f}% | "
-      f"6-month-average baseline {bt['baseline_error_pct'].mean():.1f}%")
+      f"historical average baseline {bt['baseline_error_pct'].mean():.1f}%")
 check(len(bt) == 3, "backtest ran on 3 held-out months")
+check(bt["actual"].tolist() == [68349, 63184, 77525], "backtest includes unusual expenses in recorded totals")
 
 # ---------------------------------------------------------------------------
 section("5. Spending analysis")

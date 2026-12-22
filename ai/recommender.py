@@ -21,9 +21,8 @@ import pandas as pd
 from ai.categorizer import INCOME_CATEGORIES, clean_text, extract_merchant
 from ai.forecast import forecast_next_month, monthly_totals
 
-NEEDS = ["Rent", "Groceries", "Bills & Utilities", "Transport", "Health", "Education"]
-WANTS = ["Food & Dining", "Shopping", "Entertainment", "Transfers"]  # any other category also counts as a want
-REQUIRED_COLUMNS = ["date", "description", "amount", "type"]
+from ai.transactions import NEEDS, WANTS, prepare_transactions
+
 MIN_TIPS, MAX_TIPS = 5, 8
 
 
@@ -37,40 +36,6 @@ def format_inr(amount):
         head = re.sub(r"(\d)(?=(\d{2})+$)", r"\1,", digits[:-3])
         digits = f"{head},{digits[-3:]}"
     return ("-₹" if amount < 0 else "₹") + digits
-
-
-def parse_dates(values):
-    """Read dates written as 2026-05-01 (ISO) or, failing that, 01/05/2026 (Indian day/month/year)."""
-    dates = pd.to_datetime(values, format="ISO8601", errors="coerce")
-    failed = dates.isna() & values.notna()
-    if failed.any():
-        dates[failed] = pd.to_datetime(values[failed], format="mixed", dayfirst=True, errors="coerce")
-    return dates
-
-
-def prepare_transactions(df):
-    """Clean a transactions table (sample data or a user's CSV).
-
-    Needs columns date, description, amount, type; category is optional.
-    Amounts become positive numbers, type becomes 'income' or 'expense',
-    and empty categories become missing (so the AI can fill them in).
-    """
-    missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
-    if missing:
-        raise ValueError(f"The CSV is missing column(s): {', '.join(missing)}")
-    df = df.copy()
-    if "category" not in df.columns:
-        df["category"] = np.nan
-    df["date"] = parse_dates(df["date"])
-    df["amount"] = pd.to_numeric(df["amount"], errors="coerce")
-    df = df.dropna(subset=["date", "amount", "description"])
-    df["amount"] = df["amount"].abs().astype(float)
-    df["description"] = df["description"].astype(str).str.strip()
-    kind = df["type"].astype(str).str.strip().str.lower()
-    kind = kind.replace({"credit": "income", "cr": "income", "debit": "expense", "dr": "expense"})
-    df["type"] = kind.where(kind.isin(["income", "expense"]), "expense")
-    df["category"] = df["category"].map(lambda c: c.strip() if isinstance(c, str) and c.strip() else np.nan)
-    return df.sort_values("date", kind="mergesort").reset_index(drop=True)
 
 
 def month_count(df):
@@ -361,6 +326,8 @@ def generate_recommendations(df, anomalies=None):
     are left out of the habit-based tips (trend, top merchant, weekends) so a
     single big purchase does not distort them.
     """
+    if expenses_only(df).empty:
+        return []
     nws = needs_wants_savings(df)
     months = nws["months"]
     exclude = anomalies.index[anomalies["is_anomaly"]] if anomalies is not None else None
@@ -368,11 +335,12 @@ def generate_recommendations(df, anomalies=None):
     forecast, table, next_month = forecast_next_month(df, exclude_index=exclude)
 
     tips = [savings_rate_tip(nws), fifty_thirty_twenty_tip(nws)]
-    tips += trending_tips(forecast, table, next_month)
+    if not table.empty:
+        tips += trending_tips(forecast, table, next_month)
     tips += [subscription_tip(detect_subscriptions(df)), top_merchant_tip(regular, months),
              weekend_tip(regular, months), anomaly_tip(anomalies, months)]
     tips = [t for t in tips if t is not None]
     tips.sort(key=lambda t: t["monthly_saving"], reverse=True)
-    if len(tips) < MAX_TIPS:
+    if len(tips) < MAX_TIPS and nws["needs"] > 0 and nws["income"] > 0:
         tips.append(emergency_fund_tip(nws))
     return tips[:MAX_TIPS]

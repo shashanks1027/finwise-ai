@@ -61,7 +61,7 @@ class AppTests(unittest.TestCase):
         self.assertTrue(self.ledger.equals(self.original))
 
     def test_preview_replace_and_undo(self):
-        self.visit("Upload CSV")
+        self.visit("Import CSV or PDF")
         csv = (b"date,description,amount,type,category\n"
                b"2026-10-01,Payroll,5000,income,Salary\n"
                b"2026-10-01,Payroll,5000,income,Salary\n"
@@ -78,6 +78,21 @@ class AppTests(unittest.TestCase):
         self.click("Undo last change")
         self.assertTrue(self.ledger.equals(self.original))
         self.assertFalse(self.app.session_state["used_uploads"])
+
+    def test_pdf_review_before_commit(self):
+        self.visit("Import CSV or PDF")
+        statement = (APP.parent / "web" / "assets" / "example-statement.pdf").read_bytes()
+        self.app.file_uploader[0].upload("statement.pdf", statement, "application/pdf").run()
+        self.check_page()
+        self.assertTrue(self.ledger.equals(self.original))
+        self.assertTrue(next(b for b in self.app.button if b.label == "Use this data").disabled)
+        self.app.checkbox[0].check().run()
+        self.click("Use this data")
+        self.assertEqual(len(self.ledger), 5)
+        self.assertEqual(self.ledger.query("type == 'expense'").amount.sum(), 1579.75)
+        self.assertEqual(self.ledger.query("type == 'income'").amount.sum(), 122000)
+        self.click("Undo last change")
+        self.assertTrue(self.ledger.equals(self.original))
 
     def test_start_fresh_and_reset(self):
         self.visit("Add Transaction")

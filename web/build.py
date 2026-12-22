@@ -51,8 +51,16 @@ if __name__ == "__main__":
     out = ROOT / "dist"
     out.mkdir(exist_ok=True)
     payload = model_data()
-    for name in ("index.html", "main.css", "app.mjs", "ledger.mjs", "mark.svg"):
+    for name in ("index.html", "main.css", "app.mjs", "ledger.mjs", "pdf.mjs", "mark.svg"):
         shutil.copyfile(WEB / name, out / name)
     shutil.copytree(WEB / "assets", out / "assets", dirs_exist_ok=True)
+    library = WEB / "node_modules" / "pdfjs-dist"
+    if not library.is_dir():
+        raise SystemExit("Run npm ci --prefix web --ignore-scripts before building.")
+    destination = out / "assets" / "pdfjs"
+    destination.mkdir(exist_ok=True)
+    for name in ("pdf.min.mjs", "pdf.worker.min.mjs"):
+        shutil.copyfile(library / "legacy" / "build" / name, destination / name)
+    shutil.copyfile(library / "LICENSE", destination / "LICENSE.txt")
     (out / "model.json").write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False), "utf-8")
     print("Built FinWise with", len(payload["sample"]), "sample transactions.")

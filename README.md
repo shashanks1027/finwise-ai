@@ -13,22 +13,25 @@ Personal entries stay in browser session storage. The app sends no financial ent
 
 Both versions use the same synthetic sample data and fitted TF-IDF classifier. The complete demo uses Python-generated Isolation Forest flags and backtest results. The web app uses a three-times-median rule for edited ledgers and custom date ranges, with at least five category payments. For the full Isolation Forest and recommendation engine on your data, use the Streamlit app below.
 
-After installing the dependencies, run the following from the repository root with Python 3.12 and Node 22 or newer.
+After installing the dependencies, run the following from the repository root with Python 3.12 and Node 22.13 or newer.
 
 ```bash
+npm ci --prefix web --ignore-scripts
 python web/build.py
-node --test tests/web.test.mjs
+NODE_PATH="$PWD/web/node_modules" node --test tests/web.test.mjs tests/pdf.test.mjs
 python -m http.server 8000 --bind 127.0.0.1 --directory dist
 ```
 
+In PowerShell set `$env:NODE_PATH = (Resolve-Path web/node_modules).Path` before running `node --test tests/web.test.mjs tests/pdf.test.mjs`.
+
 Open [localhost:8000](http://localhost:8000). Pushes to `main` run the Python and JavaScript tests and build the GitHub Pages artifact. Only generated `dist/` files are deployed. The builder checks both CSVs against the seeded demo generator. Never commit personal ledgers to this repository.
 
-The web build includes Onest and JetBrains Mono via Fontsource, Lucide icons and Papa Parse. Licenses are in `web/assets/`.
+The web build includes Onest and JetBrains Mono via Fontsource, Lucide icons, Papa Parse and Mozilla PDF.js. The build copies the PDF.js worker, library and license into the deployed assets.
 
 ## Streamlit requirements
 
 - Python 3.10 or newer
-- The five packages in `requirements.txt`: streamlit, pandas, numpy, scikit-learn, plotly
+- The packages in `requirements.txt`, including pdfplumber for local statement extraction
 
 ## Setup
 
@@ -70,7 +73,7 @@ On Windows without activating the environment you can call it directly, e.g.
 |---|---|
 | Dashboard | Total income, expenses, savings and savings rate; monthly income vs expenses; category breakdown |
 | Add Transaction | Type a description and the AI predicts its category live, with confidence; you can override it |
-| Upload CSV | Upload your own CSV; rows without a category are categorised by the model |
+| Import CSV or PDF | Review transactions from CSV files and text-based PDF statements |
 | Spending Patterns | Month-over-month change per category, top merchants, weekday vs weekend spending |
 | Anomalies | Unusual expenses, each with a plain-English reason ("12.8× what you usually pay at Uber") |
 | Forecast | Next month's predicted spend per category next to the actuals, plus an accuracy test |
@@ -80,11 +83,21 @@ On Windows without activating the environment you can call it directly, e.g.
 ## Working with your own data
 
 - In **Add Transaction**, select **Start a personal ledger** to begin without the demo rows. The type limits which categories are offered.
-- In **Upload CSV**, review rejected rows, edit predicted categories and decide whether to keep possible duplicates. Rejected rows require an explicit skip. Replacement is the default while only demo data is loaded.
+- In **Import CSV or PDF**, review rejected rows, edit predicted categories and decide whether to keep possible duplicates. Rejected rows require an explicit skip. Replacement is the default while only demo data is loaded.
 - **Undo last change** reverses one addition, import or reset. The ledger only lasts for the current session. Use **Export ledger CSV** before leaving and upload the file to restore it. Export prefixes descriptions starting with spreadsheet formula characters with an apostrophe.
 - If a statement ends mid-month, uncheck the final month in the analysis sidebar. Gaps between months count as zero spending. The Dashboard still shows the entire ledger.
 - The forecast excludes unusual payments when fitting each model. Actuals and test targets include every expense. Percentage errors omit zero-spend months.
 - The AI Model page compares random holdout accuracy with a five-fold evaluation on merchants absent from training. Both use synthetic data.
+
+## PDF statements
+
+Choose **Import CSV or PDF** and select a PDF up to 5 MB and 100 pages. Try the [synthetic two-page example](web/assets/example-statement.pdf). It contains five transactions, ₹1,22,000 in income and ₹1,579.75 in expenses.
+
+- Use selectable text with a date at the start of each transaction line. The importer recognizes ISO dates and day-first dates such as `31/10/2026` and `31-Oct-2026`.
+- Use separate debit and credit columns with headers, an amount with a DR/CR or type label, or explicit signs such as `-420.50` and `+2,000`. An unsigned amount alone is ambiguous.
+- Compare the number of entries, directions and amounts with the statement. PDF layouts vary. Wrapped descriptions, unfamiliar columns or unrecognized dates can cause omitted or incorrect entries. Switch to the bank's CSV if the preview disagrees. Image scans need OCR first.
+- For a locked PDF, enter its password when prompted. The hosted app reads it inside the tab. Streamlit processes the upload in the running Python app. No external statement parsing service is used.
+- Review suggested categories, duplicates and rejected entries, then confirm before importing. Use the ledger menu to undo the last import.
 
 ## CSV format for uploads
 

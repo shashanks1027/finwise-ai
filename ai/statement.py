@@ -1,0 +1,165 @@
+"""Read selectable statement text. Preserve column positions to distinguish debits from credits."""
+
+from datetime import datetime
+from io import BytesIO
+import re
+
+import pandas as pd
+import pdfplumber
+from pdfminer.pdfdocument import PDFPasswordIncorrect
+from pdfplumber.utils.exceptions import PdfminerException
+
+DATE = re.compile(r"^(?:\d{4}-\d\d-\d\d|\d{1,2}[-/. ](?:\d{1,2}|[a-z]{3})[-/. ]\d{2,4})(?=\s|$)", re.I)
+NUMBER = re.compile(r"(?:₹|INR|Rs\.?)?([+-]?(?:\d+|\d{1,3}(?:,\d{2})*,\d{3}|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?)", re.I)
+KIND = re.compile(r"(dr|cr|debit|credit|income|expense)\.?", re.I)
+SKIP = re.compile(r"(?:₹|INR|Rs\.?|[-–—]+)", re.I)
+BALANCE = re.compile(r"^(?:(?:opening|closing|starting|ending)\s+(?:balance|bal)|brought forward|carried forward)\b", re.I)
+
+
+class PasswordRequired(ValueError):
+    """Request the user's PDF password without retaining the PDF in a cache."""
+
+
+def _date(value):
+    if re.match(r"^\d{4}-", value):
+        return value
+    day, month, year = re.split(r"[-/. ]", value)
+    if month.isalpha():
+        month = str(datetime.strptime(month, "%b").month)
+    if len(year) == 2:
+        year = "20" + year
+    return f"{year}-{month.zfill(2)}-{day.zfill(2)}"
+
+
+def _lines(page):
+    lines = []
+    for w in sorted(page.extract_words(x_tolerance=2), key=lambda item: item["top"]):
+        if not lines or w["top"] - lines[-1][0]["top"] > 3:
+            lines.append([])
+        lines[-1].append(w)
+    for line in lines:
+        yield [(w["text"], (w["x0"] + w["x1"]) / 2) for w in sorted(line, key=lambda w: w["x0"])]
+
+
+def _columns(line):
+    if not any(text.lower() == "date" for text, _ in line):
+        return None
+    patterns = {
+        "debit": r"(?:debits?|withdrawals?|paid-out|dr)\b",
+        "credit": r"(?:credits?|deposits?|paid-in|cr)\b",
+        "balance": r"(?:balance|bal)\b",
+        "amount": r"(?:amount|amt)\b",
+        "type": r"(?:type|dr/cr|cr/dr)$",
+        "category": r"category$",
+    }
+    return {key: x for key, pattern in patterns.items()
+            for text, x in line if re.match(pattern, text, re.I)}
+
+
+def _amount(text):
+    match = NUMBER.fullmatch(text)
+    return match[1].replace(",", "") if match else None
+
+
+def _payment(tokens, header):
+    if "debit" in header and "credit" in header and "type" not in header:
+        d, c = header["debit"], header["credit"]
+        names = [key for key in ("debit", "credit", "balance") if key in header]
+        payments, stop = [], None
+        for word in tokens:
+            text, x = word
+            if x < min(d, c) - abs(d-c)*0.43:
+                continue
+            key = min(names, key=lambda name: abs(x-header[name]))
+            if key == "balance":
+                continue
+            value = _amount(text)
+            if value is None:
+                raise ValueError("Unreadable debit or credit")
+            stop = stop or word
+            if float(value) != 0:
+                payments.append((value, key))
+        if len(payments) != 1:
+            raise ValueError("Expected one debit or credit")
+        return stop, payments[0][0], payments[0][1], ""
+
+    if "balance" in header and "amount" in header:
+        edge = (header["balance"] + max(header["amount"], header.get("type", 0))) / 2
+        tokens = [w for w in tokens if w[1] <= edge]
+    for i in range(len(tokens)-1, 0, -1):
+        text = tokens[i][0]
+        attached = re.fullmatch(r"(.+?)(dr|cr)\.?", text, re.I)
+        if attached and _amount(attached[1]):
+            return tokens[i], _amount(attached[1]), attached[2], ""
+        kind = KIND.fullmatch(text)
+        if not kind:
+            continue
+        before = _amount(tokens[i-1][0])
+        after = _amount(tokens[i+1][0]) if i+1 < len(tokens) else None
+        if not before and not after:
+            continue
+        type_first = "type" in header and header["type"] < header.get("amount", 0)
+        use_after = after and (not before or type_first)
+        tail = " ".join(t for t, _ in tokens[i+(2 if use_after else 1):])
+        category = tail if header.get("category") else ""
+        return tokens[i if use_after else i-1], after if use_after else before, kind[1], category
+
+    value = _amount(tokens[-1][0]) if tokens else None
+    if not value or value[0] not in "+-":
+        raise ValueError("Missing debit or credit direction")
+    return tokens[-1], value, "expense" if value[0] == "-" else "income", ""
+
+
+def _read_pages(doc):
+    if len(doc.pages) > 100:
+        raise ValueError("Choose a statement with at most 100 pages.")
+    rows, issues, header = [], [], {}
+    for page in doc.pages:
+        count = len(rows) + len(issues)
+        for i, line in enumerate(_lines(page), 1):
+            text = " ".join(t for t, _ in line)
+            match = DATE.match(text)
+            if not match:
+                columns = _columns(line)
+                if columns is not None:
+                    header = columns
+                continue
+            cells = line[len(match[0].split()):]
+            if BALANCE.match(text[match.end():].strip()):
+                continue
+            tokens = [w for w in cells if not SKIP.fullmatch(w[0])]
+            try:
+                stop, amount, kind, category = _payment(tokens, header)
+                desc = cells[:cells.index(stop)]
+                while desc and SKIP.fullmatch(desc[-1][0]):
+                    desc.pop()
+                rows.append(dict(date=_date(match[0]), description=" ".join(t for t, _ in desc),
+                                 amount=amount, type=kind, category=category))
+            except ValueError as error:
+                issues.append(f"Page {page.page_number}, line {i} · {error}")
+        if len(rows)+len(issues) == count:
+            issues.append(f"Page {page.page_number} · No readable transactions")
+        page.close()
+    if not rows:
+        raise ValueError("No readable transactions found. Use a text PDF with dates and debit/credit "
+                         "amounts, or import CSV. Scans need OCR. " + " ".join(issues[:2]))
+    return pd.DataFrame(rows), issues
+
+
+def read_statement(content, password=""):
+    if len(content) > 5_000_000:
+        raise ValueError("Choose a PDF under 5 MB.")
+    if b"%PDF-" not in content[:1024]:
+        raise ValueError("Not a PDF document.")
+    try:
+        with pdfplumber.open(BytesIO(content), password=password, unicode_norm="NFKC") as doc:
+            return _read_pages(doc)
+    except PdfminerException as error:
+        if isinstance(error.__context__, PDFPasswordIncorrect) or any(
+                isinstance(arg, PDFPasswordIncorrect) for arg in error.args):
+            raise PasswordRequired("Enter the correct PDF password to continue.") from None
+        raise ValueError("Could not open this document. Try a fresh copy or a CSV.") from None
+    except ValueError:
+        raise
+    except Exception as error:
+        raise ValueError("Could not extract transactions from this PDF.") from error

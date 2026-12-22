@@ -23,6 +23,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from ai.statement import PasswordRequired, read_statement
 from ai.transactions import CATEGORIES, duplicate_mask, export_csv, read_upload, validate_transactions
 from ai.anomaly import CONTAMINATION, MIN_EXPENSES, detect_anomalies
 from ai.categorizer import accuracy_on, categorize_missing, top_predictions, train_categorizer, unseen_merchant_scores
@@ -35,14 +36,14 @@ from ai.recommender import (INCOME_CATEGORIES, NEEDS, WANTS, category_totals, de
 SAMPLE_CSV = Path(__file__).resolve().parent / "data" / "transactions.csv"
 COLUMNS = ["date", "description", "amount", "type", "category", "source", "confidence"]
 COLORS = {"income": "#2E9E5B", "expense": "#D9534F", "savings": "#3B7DD8", "forecast": "#F0A202"}
-PAGES = ["Dashboard", "Add Transaction", "Upload CSV", "Spending Patterns",
+PAGES = ["Dashboard", "Add Transaction", "Import CSV or PDF", "Spending Patterns",
          "Anomalies", "Forecast", "Recommendations", "AI Model"]
 
 # How tables show each column.
 TABLE_COLUMNS = {
     "date": st.column_config.DateColumn("Date", format="DD MMM YYYY"),
     "description": st.column_config.TextColumn("Description", width="large"),
-    "amount": st.column_config.NumberColumn("Amount", format="₹%.0f"),
+    "amount": st.column_config.NumberColumn("Amount", format="₹%.2f"),
     "type": "Type",
     "category": "Category",
     "source": "Source",
@@ -256,32 +257,53 @@ def page_add_transaction(df, categorizer):
 
 
 def page_upload(categorizer):
-    st.title("📤 Upload your own CSV")
-    st.markdown("Use **date, description, amount, type** and optionally **category**. "
+    st.title("Import CSV or PDF")
+    st.caption("PDF statements need selectable text, a date and one payment per line. Use debit and credit "
+               "columns, explicit DR/CR labels or signed amounts. Scans need OCR.")
+    st.markdown("For CSV, use **date, description, amount, type** and optionally **category**. "
                 "Dates may be `2026-10-31` or `31/10/2026`. Use income or expense, credit or debit. "
                 "The type sets the direction, so negative amounts become positive. Leave categories blank for AI.")
     st.download_button("Download an example CSV", EXAMPLE_UPLOAD, file_name="example_upload.csv", mime="text/csv")
-    file = st.file_uploader("Choose a CSV file", type="csv")
+    example = SAMPLE_CSV.parents[1] / "web" / "assets" / "example-statement.pdf"
+    st.download_button("Download an example PDF", example.read_bytes(),
+                       file_name=example.name, mime="application/pdf")
+    file = st.file_uploader("Choose a CSV or PDF statement", type=["csv", "pdf"])
     if file is None:
         return
     content = file.getvalue()
     file_key = sha256(content).hexdigest()
     if file_key in st.session_state.get("used_uploads", set()):
-        st.info("This CSV is already in the ledger. Open Dashboard to see the results.")
+        st.info("This file is already in the ledger. Open Dashboard to see the results.")
         return
+    pdf = file.name.lower().endswith(".pdf") or file.type == "application/pdf"
+    issues = []
     try:
-        cleaned, rejected = validate_transactions(read_upload(content))
+        if pdf:
+            try:
+                raw, issues = read_statement(content)
+            except PasswordRequired:
+                password = st.text_input("PDF password", type="password", key=f"password_{file_key}")
+                if not password:
+                    st.info("This statement requires a PDF password.")
+                    return
+                raw, issues = read_statement(content, password)
+        else:
+            raw = read_upload(content)
+        cleaned, rejected = validate_transactions(raw)
     except ValueError as error:
         st.error(f"Could not read this file. {error}")
         return
-    st.subheader(f"{len(cleaned)} valid · {len(rejected)} rejected")
+    st.subheader(f"{len(cleaned)} valid · {len(rejected) + len(issues)} rejected")
     approved = True
-    if not rejected.empty:
-        st.error("Correct these rows in the file or explicitly skip them. Row 1 is the header.")
-        st.dataframe(rejected, hide_index=True)
+    if issues or not rejected.empty:
+        for issue in issues[:10]:
+            st.warning(issue)
+        if not rejected.empty:
+            st.error("Check these rejected entries before importing.")
+            st.dataframe(rejected.drop(columns="row") if pdf else rejected, hide_index=True)
         if cleaned.empty:
             return
-        approved = st.checkbox("Skip rejected rows and import only valid rows", key=f"skip_{file_key}")
+        approved = st.checkbox("Skip rejected entries and unreadable pages", key=f"skip_{file_key}")
     if cleaned.empty:
         st.info("The file has no transactions.")
         return
@@ -330,6 +352,10 @@ def page_upload(categorizer):
     totals = overall_totals(preview)
     st.write(f"Importing {len(preview)} rows · {format_inr(totals['income'])} income · "
              f"{format_inr(totals['expense'])} expenses")
+    if pdf:
+        st.caption("Some layouts may omit entries. Compare the dates, amounts and direction with your statement.")
+        reviewed = st.checkbox("I checked these entries against my statement", key=f"reviewed_{file_key}")
+        approved = approved and reviewed
     if st.button("Use this data", type="primary", disabled=not approved):
         preview["source"] = preview["categorized_by"].map(
             {"AI": "Uploaded - AI category", "Given": "Uploaded", "Edited": "Uploaded - corrected"})
@@ -672,7 +698,7 @@ def main():
         page_dashboard(df)
     elif page == "Add Transaction":
         page_add_transaction(df, get_categorizer())
-    elif page == "Upload CSV":
+    elif page == "Import CSV or PDF":
         page_upload(get_categorizer())
     elif page == "Spending Patterns":
         page_patterns(df)

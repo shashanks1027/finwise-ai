@@ -127,7 +127,7 @@ function render() {
     <button class="primary" data-action="add">${icon('plus')} Add<span> transaction</span></button>`;
   main.innerHTML = `<div class="heading"><h1>${pages[page]}</h1><div class="actions">
     <button data-action="period" class="outline">${icon('calendar-days', 16)}${monthSpan(start, end)} ${icon('chevron-down', 15)}</button>
-    <button data-action="import" class="outline" aria-label="Import CSV">${icon('upload', 16)}<span>Import CSV</span></button>
+    <button data-action="import" class="outline" aria-label="Import CSV or PDF">${icon('upload', 16)}<span>Import CSV or PDF</span></button>
     </div></div>${{ overview, transactions, insights, forecast: forecastPage }[page]()}`;
   if (page === 'transactions') list();
 }
@@ -443,24 +443,45 @@ function edit(index) {
 }
 function importFile() {
   dialog(
-    'Import CSV',
-    `<p>Use date, description, amount, type and optional category. Dates support YYYY-MM-DD or DD/MM/YYYY. Use income or expense for direction. Negative amounts become positive.</p>
-  <button class="link" data-action="example">Download example CSV ${icon('download')}</button>
-  <label class="file">Choose a CSV<input type="file" accept=".csv,text/csv" id="csv"></label><div id="preview"></div>`,
+    'Import CSV or PDF',
+    `<p>Choose a bank statement PDF with selectable text or a CSV. Files are read in this tab.</p>
+    <label class="file">Statement file<input type="file" accept=".pdf,application/pdf,.csv,text/csv" id="csv"></label>
+    <div id="unlock"></div>
+    <a class="link" href="./assets/example-statement.pdf" download>Download example PDF ${icon('download')}</a>
+    <details id="formats"><summary>Supported formats</summary>
+      <p>PDF · One dated transaction per line, with debit and credit columns, DR/CR labels or signed amounts. Scans need OCR.</p>
+      <p>CSV · Use date, description, amount, type and optional category. Dates support YYYY-MM-DD or DD/MM/YYYY.</p>
+      <button class="link" data-action="example">Download example CSV ${icon('download')}</button>
+    </details>
+    <div id="preview"></div>`,
   );
-  $('#csv').onchange = async (e) => {
+  const input = $('#csv');
+  let revision = 0;
+  input.onchange = () => read();
+  async function read(password = '') {
+    const job = ++revision;
+    const current = () => input === $('#csv') && job === revision;
     $('#preview').innerHTML = '';
+    $('#unlock').innerHTML = '';
     $('#error').textContent = '';
-    const file = e.target.files[0];
+    const file = input.files[0];
     if (!file) return;
+    const pdf = /\.pdf$/i.test(file.name) || file.type === 'application/pdf';
+    $('#formats').open = false;
+    $('#preview').textContent = pdf ? 'Reading statement…' : 'Reading CSV…';
     try {
-      if (file.size > 5000000) throw Error('Choose a CSV under 5 MB.');
-      const text = await file.text();
-      if ($('#csv') !== e.target || e.target.files[0] !== file) return;
-      pending = previewCSV(text, window.Papa, data);
+      if (file.size > 5000000) throw Error('Choose a file under 5 MB.');
+      const result = pdf
+        ? await (
+            await import('./pdf.mjs')
+          ).previewPDF(new Uint8Array(await file.arrayBuffer()), data, password)
+        : previewCSV(await file.text(), window.Papa, data);
+      if (!current()) return;
+      pending = result;
       const { valid, errors } = pending;
       $('#preview').innerHTML = `<p>${valid.length} valid · ${errors.length} rejected</p>
-        ${errors.length ? `<p class="danger">${errors.slice(0, 5).map(esc).join('<br>')}</p><label class="check"><input type="checkbox" id="ack"> Skip all rejected rows</label>` : ''}
+        ${pdf ? '<span>Check each date, direction and amount against the statement. Some layouts can omit entries.</span>' : ''}
+        ${errors.length ? `<p class="danger">${errors.slice(0, 5).map(esc).join('<br>')}</p><label class="check"><input type="checkbox" id="ack"> Skip rejected entries and unreadable pages</label>` : ''}
         ${
           valid.length
             ? `<label>Import mode<select id="mode"><option value="replace">Replace current data</option><option value="append" ${state.original ? '' : 'selected'}>Append to current data</option></select></label>
@@ -470,6 +491,8 @@ function importFile() {
         ${r.confidence != null ? ` · ${Math.round(r.confidence * 100)}% confidence` : ''}<select data-row="${i}">${options(data.categories[r.type], r.category)}</select></label>`,
           )
           .join('')}</div>
+        <div id="import-total"></div>
+        ${pdf ? '<label class="check"><input type="checkbox" id="reviewed"> I checked these entries against my statement</label>' : ''}
         <button class="primary" id="accept">Import transactions</button>`
             : ''
         }`;
@@ -481,6 +504,14 @@ function importFile() {
           ? `<label class="check"><input type="checkbox" id="keep"> Keep ${count} possible duplicates</label>`
           : '';
         pending.duplicate = duplicate;
+        const summarize = () => {
+          const selected = valid.filter((_, i) => !duplicate[i] || $('#keep')?.checked);
+          const total = (kind) => money(sum(selected.filter((r) => r.type === kind)));
+          $('#import-total').textContent =
+            `${selected.length} to import · ${total('income')} in · ${total('expense')} out`;
+        };
+        if ($('#keep')) $('#keep').onchange = summarize;
+        summarize();
       };
       $('#mode').onchange = matches;
       matches();
@@ -488,6 +519,10 @@ function importFile() {
         if (e.target.dataset.row) valid[Number(e.target.dataset.row)].category = e.target.value;
       };
       $('#accept').onclick = () => {
+        if (pdf && !$('#reviewed').checked) {
+          $('#error').textContent = 'Review the statement and check the confirmation box first.';
+          return;
+        }
         if (errors.length && !$('#ack').checked) {
           $('#error').textContent = 'Confirm that rejected rows can be skipped.';
           return;
@@ -504,9 +539,20 @@ function importFile() {
         );
       };
     } catch (err) {
-      if ($('#error')) $('#error').textContent = err.message;
+      if (!current()) return;
+      $('#preview').innerHTML = '';
+      $('#error').textContent = err.message;
+      if (pdf && err.message.includes('PDF password')) {
+        $('#unlock').innerHTML =
+          '<form><label>PDF password<input name="password" type="password" autocomplete="off" required></label><button class="outline">Open statement</button></form>';
+        $('#unlock form').onsubmit = (e) => {
+          e.preventDefault();
+          read(e.target.elements.password.value);
+        };
+        $('#unlock input').focus();
+      }
     }
-  };
+  }
 }
 function download(entries, name = 'finwise') {
   if (!entries.length) {
@@ -547,7 +593,7 @@ function dataMenu() {
   dialog(
     'Ledger settings',
     `<p>${state.rows.length} transactions. ${state.demo ? 'Includes sample entries.' : ''} Changes are saved in this tab. Export your ledger before closing it.</p>
-    ${[['export', 'download', 'Export entire ledger'], ['import', 'upload', 'Import CSV'], ...(previous ? [['undo', 'undo-2', 'Undo last change']] : []), ['fresh', 'file-text', 'Start empty ledger'], ['reset', 'rotate-ccw', 'Restore sample data']].map(([k, ic, text]) => `<button class="menuitem" data-action="${k}">${icon(ic)} ${text}</button>`).join('')}`,
+    ${[['export', 'download', 'Export entire ledger'], ['import', 'upload', 'Import CSV or PDF'], ...(previous ? [['undo', 'undo-2', 'Undo last change']] : []), ['fresh', 'file-text', 'Start empty ledger'], ['reset', 'rotate-ccw', 'Restore sample data']].map(([k, ic, text]) => `<button class="menuitem" data-action="${k}">${icon(ic)} ${text}</button>`).join('')}`,
   );
 }
 function confirmReset(fresh) {

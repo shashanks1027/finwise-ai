@@ -41,6 +41,24 @@ test('honour explicit directions and flag ambiguous rows and unreadable pages', 
   assert.match(errors[2], /Page 2/);
 });
 
+test('read minus-signed debits, unsigned credits and wrapped descriptions', async () => {
+  const bytes = readFileSync(new URL('./fixtures/signed-statement.pdf', import.meta.url));
+  const { valid, errors } = await previewPDF(new Uint8Array(bytes), data);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(
+    valid.map((r) => [r.date, r.type, r.amount]),
+    [
+      ['2026-12-01', 'income', 0.25],
+      ['2026-12-01', 'income', 1500],
+      ['2026-12-02', 'expense', 420.5],
+      ['2026-12-03', 'expense', 1000],
+      ['2026-12-04', 'expense', 215],
+      ['2026-12-05', 'income', 99],
+    ],
+  );
+  assert.equal(valid[2].description, 'UPI-Debit-444455556666-Swiggy-YESB0 YESBANK-swiggy@ybl-Food order');
+});
+
 test('unreadable files do not yield transactions', async () => {
   await assert.rejects(previewPDF(new Uint8Array([1, 2, 3]), data), /Could not open/);
 });

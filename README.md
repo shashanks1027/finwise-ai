@@ -93,8 +93,8 @@ On Windows without activating the environment you can call it directly, e.g.
 
 Choose **Import CSV or PDF** and select a PDF up to 5 MB and 100 pages. Try the [synthetic two-page example](web/assets/example-statement.pdf). It contains five transactions, ₹1,22,000 in income and ₹1,579.75 in expenses.
 
-- Use selectable text with a date at the start of each transaction line. The importer recognizes ISO dates and day-first dates such as `31/10/2026` and `31-Oct-2026`.
-- Use separate debit and credit columns with headers, an amount with a DR/CR or type label, or explicit signs such as `-420.50` and `+2,000`. An unsigned amount alone is ambiguous.
+- Use selectable text with a date at the start of each transaction line. The importer recognizes ISO dates and day-first dates such as `31/10/2026`, `31-Oct-2026` and `31 Oct '26`. Descriptions that wrap onto the next lines are joined.
+- Use separate debit and credit columns with headers, an amount with a DR/CR or type label, or explicit signs such as `-₹420.50` and `+2,000`. When a statement marks only debits with a minus sign and never uses a plus sign, unsigned amounts are read as credits. Otherwise an unsigned amount is ambiguous and is listed for review.
 - Compare the number of entries, directions and amounts with the statement. PDF layouts vary. Wrapped descriptions, unfamiliar columns or unrecognized dates can cause omitted or incorrect entries. Switch to the bank's CSV if the preview disagrees. Image scans need OCR first.
 - For a locked PDF, enter its password when prompted. The hosted app reads it inside the tab. Streamlit processes the upload in the running Python app. No external statement parsing service is used.
 - Review suggested categories, duplicates and rejected entries, then confirm before importing. Use the ledger menu to undo the last import.

@@ -1,14 +1,17 @@
 import { validate } from './ledger.mjs';
 
-const DATE = /^(?:\d{4}-\d\d-\d\d|\d{1,2}[-/. ](?:\d{1,2}|[a-z]{3})[-/. ]\d{2,4})(?=\s|$)/i;
+const DATE = /^(?:\d{4}-\d\d-\d\d|\d{1,2}[-/. ](?:\d{1,2}|[a-z]{3})[-/. ]['’]?\d{2,4})(?=\s|$)/i;
+// The sign may come before or after the currency: -₹360 and ₹-360.
 const NUMBER =
-  /^(?:₹|INR|Rs\.?)?([+-]?(?:\d+|\d{1,3}(?:,\d{2})*,\d{3}|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?)$/i;
+  /^([+-]?)(?:₹|INR|Rs\.?)?([+-]?(?:\d+|\d{1,3}(?:,\d{2})*,\d{3}|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?)$/i;
 const KIND = /^(dr|cr|debit|credit|income|expense)\.?$/i;
+const RANGE = /^(?:[-–—]|to)\s+/i;
+const REFERENCE = /^\d{10,}$/;
 const months = 'jan feb mar apr may jun jul aug sep oct nov dec'.split(' ');
 
 function isoDate(value) {
   if (/^\d{4}-/.test(value)) return value;
-  let [d, m, y] = value.toLowerCase().split(/[-/. ]/);
+  let [d, m, y] = value.toLowerCase().replace(/['’]/g, '').split(/[-/. ]/);
   if (!/^\d+$/.test(m)) m = String(months.indexOf(m) + 1);
   return [y.length === 2 ? '20' + y : y, m.padStart(2, '0'), d.padStart(2, '0')].join('-');
 }
@@ -59,9 +62,13 @@ function parseRow(line, date, header, data) {
   )
     return null;
   const tokens = cells.filter((w) => !/^(?:₹|INR|Rs\.?|[-–—]+)$/i.test(w.text));
-  const price = (w) => w?.text.match(NUMBER)?.[1].replaceAll(',', '');
+  const price = (w) => {
+    const match = w?.text.match(NUMBER);
+    return match ? (match[1] + match[2]).replaceAll(',', '') : undefined;
+  };
   let amount,
     type,
+    sign = null,
     category = '',
     stop;
   if (header.debit != null) {
@@ -116,19 +123,54 @@ function parseRow(line, date, header, data) {
       }
     }
     if (!type) {
+      // Signed amounts carry their direction. An unsigned one is decided
+      // later from the rest of the statement (see resolve).
       stop = tokens.at(-1);
       amount = price(stop);
-      if (!amount || !/^[+-]/.test(amount)) throw Error('Missing debit or credit direction');
-      type = amount.startsWith('-') ? 'expense' : 'income';
+      if (!amount) throw Error('Missing debit or credit direction');
+      sign = /^[+-]/.test(amount) ? amount[0] : '';
+      type = { '-': 'expense', '+': 'income' }[sign] ?? 'unsigned';
     }
   }
   const description = cells
     .slice(0, cells.indexOf(stop))
+    .filter((w) => !REFERENCE.test(w.text))
     .map((w) => w.text)
     .join(' ')
     .replace(/\s+(?:₹|INR|Rs\.?|[-–—]+)$/i, '')
     .trim();
-  return validate({ date: isoDate(date), description, type, amount, category }, data);
+  return { row: { date: isoDate(date), description, type, amount, category }, sign, limit: stop.x };
+}
+
+// Many statements mark only debits with a minus sign. If this one has
+// minus signs and never a plus, an unsigned amount is a credit. Otherwise
+// it stays ambiguous and is reported instead of guessed.
+// A page without transactions is reported when it has no text (a scan) or
+// sits between pages with transactions. Cover and summary pages are not.
+function resolve(entries, data) {
+  const signs = new Set(entries.map((e) => e.sign));
+  const unsignedIsCredit = signs.has('-') && !signs.has('+');
+  const pages = entries.filter((e) => e.row).map((e) => e.page);
+  const first = Math.min(...pages),
+    last = Math.max(...pages);
+  const valid = [],
+    errors = [];
+  for (const { row, where, error, page, blank } of entries) {
+    try {
+      if (blank === 'text' && (page < first || page > last)) continue;
+      if (blank === 'text') throw Error(`Page ${page} · No readable transactions`);
+      if (blank === 'none') throw Error(`Page ${page} · No text found. Scanned pages need OCR`);
+      if (error) throw Error(error);
+      if (row.type === 'unsigned') {
+        if (!unsignedIsCredit) throw Error('Missing debit or credit direction');
+        row.type = 'income';
+      }
+      valid.push(validate(row, data));
+    } catch (err) {
+      errors.push(where ? `${where} · ${err.message}` : err.message);
+    }
+  }
+  return { valid, errors };
 }
 
 export async function previewPDF(bytes, data, password = '') {
@@ -143,8 +185,7 @@ export async function previewPDF(bytes, data, password = '') {
     useWasm: false,
     verbosity: 0,
   });
-  const valid = [],
-    errors = [];
+  const entries = [];
   try {
     const doc = await task.promise;
     if (doc.numPages > 100) throw new RangeError('Choose a statement with at most 100 pages.');
@@ -152,22 +193,44 @@ export async function previewPDF(bytes, data, password = '') {
     for (let p = 1; p <= doc.numPages; p++) {
       const page = await doc.getPage(p);
       const lines = linesOf((await page.getTextContent()).items);
-      const count = valid.length + errors.length;
+      const count = entries.length;
+      // The transaction whose description may wrap onto the next lines.
+      let last = null;
       for (const [i, line] of lines.entries()) {
         const text = line.map((w) => w.text).join(' ');
         const date = text.match(DATE)?.[0];
+        const rest = date ? text.slice(date.length).trim() : '';
         if (!date) {
-          header = columns(line) ?? header;
+          const heading = columns(line);
+          const wrapped =
+            !heading &&
+            last &&
+            last.y - line[0].y <= 14 &&
+            last.lines < 3 &&
+            line.every((w) => w.x < last.limit);
+          if (wrapped) {
+            const words = line.filter((w) => !REFERENCE.test(w.text)).map((w) => w.text);
+            last.row.description += ' ' + words.join(' ');
+            last.y = line[0].y;
+            last.lines++;
+          } else last = null;
+          header = heading ?? header;
           continue;
         }
+        last = null;
+        // A period such as "01 Dec '26 - 22 Dec '26" is not a transaction.
+        if (RANGE.test(rest) && DATE.test(rest.replace(RANGE, ''))) continue;
+        const where = `Page ${p}, line ${i + 1}`;
         try {
-          const row = parseRow(line, date, header, data);
-          if (row) valid.push(row);
+          const parsed = parseRow(line, date, header, data);
+          if (!parsed) continue;
+          entries.push({ ...parsed, where, page: p });
+          last = { ...parsed, y: line[0].y, lines: 0 };
         } catch (err) {
-          errors.push(`Page ${p}, line ${i + 1} · ${err.message}`);
+          entries.push({ where, error: err.message, page: p });
         }
       }
-      if (count === valid.length + errors.length) errors.push(`Page ${p} · No readable transactions`);
+      if (count === entries.length) entries.push({ page: p, blank: lines.length ? 'text' : 'none' });
       page.cleanup();
     }
   } catch (err) {
@@ -177,6 +240,7 @@ export async function previewPDF(bytes, data, password = '') {
   } finally {
     await task.destroy();
   }
+  const { valid, errors } = resolve(entries, data);
   if (!valid.length)
     throw Error(
       'No readable transactions found. Use a text-based statement with dates and debit/credit amounts, or import CSV. Scans need OCR. ' +

@@ -239,15 +239,6 @@ main {
     transform: translateY(0);
   }
 }
-@media (max-width: 740px) {
-  .desc > span + span {
-    min-width: 0;
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  .desc small { line-height: 1.4; }
-  .key button { line-height: 1.3; }
-}
 .heading {
   margin: 32px 0 24px;
 }
@@ -1277,6 +1268,17 @@ footer button,
   .tr b {
     max-width: 34vw;
     overflow-wrap: anywhere;
+  }
+  .desc > span + span {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .desc small {
+    line-height: 1.4;
+  }
+  .key button {
+    line-height: 1.3;
   }
   .tooltip {
     font-size: 11px;

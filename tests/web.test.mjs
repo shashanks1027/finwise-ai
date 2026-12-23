@@ -9,6 +9,9 @@ import {
   backtest,
   sum,
   predict,
+  suggest,
+  counterparty,
+  outliers,
   previewCSV,
   duplicates,
   validate,
@@ -89,4 +92,19 @@ test('income-only, empty and missing months', () => {
     backtest(changed, start, start + 3).at(-1).linear_regression,
     backtest(rows, start, start + 3).at(-1).linear_regression,
   );
+});
+
+test('rules, counterparty names and transfers left out of unusual spending', () => {
+  const c = data.classifier;
+  assert.equal(suggest(c, 'UPI-Debit-1-ME-x@slc-self transfer', 'expense').category, 'Transfers');
+  assert.equal(suggest(c, 'Account Transfer-Debit-REF 1-Payment', 'expense').category, 'Transfers');
+  assert.equal(suggest(c, 'Interest Cr. for 01-Dec-2026', 'income').category, 'Other Income');
+  assert.equal(suggest(c, 'UPI-Credit-2-Rishaan Nair-KKBK0', 'income').category, 'Other Income');
+  assert.equal(suggest(c, 'Salary Credit - Acme Technologies Pvt Ltd', 'income').category, 'Salary');
+  assert.equal(counterparty('UPI-Debit-918315984267-GURRAM SUHAS-IDFB0040101-suhas.21g@okicici-Payment'), 'Gurram Suhas');
+  assert.equal(counterparty('UPI/Swiggy/412345678'), 'Swiggy');
+  assert.equal(counterparty('Uber - Trip #9979'), 'Uber');
+  const row = (amount, category) => ({ date: '2026-12-01', type: 'expense', amount, category, description: 'x' });
+  const rows = [...[10, 10, 10, 10, 100].map((a) => row(a, 'Transfers')), ...[10, 10, 10, 10, 100].map((a) => row(a, 'Shopping'))];
+  assert.deepEqual(outliers(rows).map((r) => r.category), ['Shopping']);
 });

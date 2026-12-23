@@ -33,6 +33,62 @@ export function predict(model, description, type) {
     .sort((a, b) => b.confidence - a.confidence);
 }
 
+// Clear wording beats a guess. These rules run before the model.
+export function rule(description, type) {
+  const d = description.toLowerCase();
+  if (/\bself[ -]?transfer\b|\b(?:account|fund|a\/c)[ -]?transfer\b/.test(d))
+    return type === 'income' ? 'Other Income' : 'Transfers';
+  if (type === 'income' && /\binterest\s*(?:cr|credit|earned|paid)\b|\b(?:refund|cashback|reversal)\b/.test(d))
+    return 'Other Income';
+  return null;
+}
+
+// The model's suggestion, after the rules. Salary needs the word or a confident
+// prediction; small transfers from people are otherwise labelled Salary.
+export function suggest(model, description, type) {
+  const fixed = rule(description, type);
+  if (fixed) return { category: fixed, confidence: 1 };
+  const ranked = predict(model, description, type);
+  if (
+    type === 'income' &&
+    ranked[0].category === 'Salary' &&
+    ranked[0].confidence < 0.5 &&
+    !/\b(?:salary|payroll|sal)\b/i.test(description)
+  )
+    return ranked.find((r) => r.category === 'Other Income');
+  return ranked[0];
+}
+
+// The person or business behind a bank narration, used to group payments.
+// "UPI-Debit-9183…-GURRAM SUHAS-IDFB0040101-suhas@okicici" -> "Gurram Suhas"
+const CHANNEL =
+  /^(?:upi|imps|neft|rtgs|pos|ach|nach|ecs|mmt|debit|credit|refund|dr|cr|payment|paid|ref|to|from|via|by|p2p|p2m|txn)$/i;
+export function counterparty(description) {
+  const text = description.replace(/\s+/g, ' ').trim();
+  const hyphens = (text.match(/-/g) || []).length;
+  const parts = text.split(hyphens >= 3 ? /\/|#|\||@| - |-/ : /\/|#|\||@| - /);
+  const name =
+    parts
+      .map((p) => p.trim())
+      .find(
+        (p) =>
+          /[a-z].*[a-z]/i.test(p) &&
+          !CHANNEL.test(p) &&
+          !/\d{3,}/.test(p) &&
+          !/^[a-z]{4}0[a-z0-9]{6}$/i.test(p) &&
+          !/^(?:payment|paid|sent|received)\b/i.test(p),
+      ) ?? text;
+  const words = name.replace(/\d+/g, '').trim().split(' ');
+  return words
+    .map((w) => (w === w.toUpperCase() && w.length > 1 ? w[0] + w.slice(1).toLowerCase() : w))
+    .join(' ');
+}
+
+// Whole days, independent of the browser's time zone.
+export const dayNumber = (date) =>
+  Date.UTC(Number(date.slice(0, 4)), Number(date.slice(5, 7)) - 1, Number(date.slice(8, 10))) / 864e5;
+export const dayString = (n) => new Date(n * 864e5).toISOString().slice(0, 10);
+
 export function validate(row, data) {
   let date = String(row.date || '')
     .trim()
@@ -69,7 +125,7 @@ export function validate(row, data) {
     .trim()
     .toLowerCase();
   const result = { date, description, amount, type };
-  if (!given) return { ...result, ...predict(data.classifier, description, type)[0] };
+  if (!given) return { ...result, ...suggest(data.classifier, description, type) };
   const category = data.categories[type].find((c) => c.toLowerCase() === given);
   if (!category) throw Error('Invalid category for ' + type);
   return { ...result, category };
@@ -145,8 +201,9 @@ export function median(values) {
 
 export function outliers(rows) {
   // Custom ledgers use an explainable category threshold. Demo flags come from the Python forest.
+  // Transfers vary by nature (rent shares, own accounts, card bills), so they are not flagged.
   const groups = new Map();
-  for (const r of rows.filter((r) => r.type === 'expense')) {
+  for (const r of rows.filter((r) => r.type === 'expense' && r.category !== 'Transfers')) {
     if (!groups.has(r.category)) groups.set(r.category, []);
     groups.get(r.category).push(r.amount);
   }

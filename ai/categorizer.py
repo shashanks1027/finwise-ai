@@ -141,6 +141,20 @@ def top_predictions(model, description, k=3, kind=None):
     return [(model.classes_[i], float(probabilities[i])) for i in order]
 
 
+TRANSFER_RULE = re.compile(r"\bself[ -]?transfer\b|\b(?:account|fund|a/c)[ -]?transfer\b", re.I)
+OTHER_INCOME_RULE = re.compile(r"\binterest\s*(?:cr|credit|earned|paid)\b|\b(?:refund|cashback|reversal)\b", re.I)
+SALARY_WORDS = re.compile(r"\b(?:salary|payroll|sal)\b", re.I)
+
+
+def rule_category(description, kind):
+    """Clear wording beats a guess. Same rules as the web app (web/ledger.mjs)."""
+    if TRANSFER_RULE.search(description):
+        return "Other Income" if kind == "income" else "Transfers"
+    if kind == "income" and OTHER_INCOME_RULE.search(description):
+        return "Other Income"
+    return None
+
+
 def categorize_missing(model, df):
     """Fill in missing categories with the model's prediction.
 
@@ -155,9 +169,23 @@ def categorize_missing(model, df):
     df["confidence"] = np.nan
     df["categorized_by"] = "Given"
     if missing.any():
-        predictions = predict_categories(model, df.loc[missing, "description"], df.loc[missing, "type"])
-        df.loc[missing, "category"] = predictions["category"].to_numpy()
-        df.loc[missing, "confidence"] = predictions["confidence"].to_numpy()
+        descriptions, kinds = df.loc[missing, "description"], df.loc[missing, "type"]
+        predictions = predict_categories(model, descriptions, kinds)
+        probabilities = model.predict_proba(list(descriptions))
+        other = probabilities[:, list(model.classes_).index("Other Income")]
+        categories, confidence = [], []
+        for i, (text, kind) in enumerate(zip(descriptions, kinds)):
+            category, score = predictions["category"].iat[i], predictions["confidence"].iat[i]
+            fixed = rule_category(str(text), kind)
+            if fixed:
+                category, score = fixed, 1.0
+            elif category == "Salary" and score < 0.5 and not SALARY_WORDS.search(str(text)):
+                # Salary needs the word or a confident prediction.
+                category, score = "Other Income", other[i]
+            categories.append(category)
+            confidence.append(score)
+        df.loc[missing, "category"] = categories
+        df.loc[missing, "confidence"] = confidence
         df.loc[missing, "categorized_by"] = "AI"
     return df
 

@@ -28,6 +28,7 @@ function linesOf(items) {
         text: match[0],
         y,
         x: x + (item.width * (match.index + match[0].length / 2)) / item.str.length,
+        right: x + (item.width * (match.index + match[0].length)) / item.str.length,
       });
     }
   }
@@ -132,14 +133,19 @@ function parseRow(line, date, header, data) {
       type = { '-': 'expense', '+': 'income' }[sign] ?? 'unsigned';
     }
   }
-  const description = cells
-    .slice(0, cells.indexOf(stop))
-    .filter((w) => !REFERENCE.test(w.text))
+  const words = cells.slice(0, cells.indexOf(stop)).filter((w) => !REFERENCE.test(w.text));
+  const description = words
     .map((w) => w.text)
     .join(' ')
     .replace(/\s+(?:₹|INR|Rs\.?|[-–—]+)$/i, '')
     .trim();
-  return { row: { date: isoDate(date), description, type, amount, category }, sign, limit: stop.x };
+  return {
+    row: { date: isoDate(date), description, type, amount, category },
+    sign,
+    limit: stop.x,
+    right: Math.max(0, ...words.map((w) => w.right)),
+    pieces: [],
+  };
 }
 
 // Many statements mark only debits with a minus sign. If this one has
@@ -147,7 +153,14 @@ function parseRow(line, date, header, data) {
 // it stays ambiguous and is reported instead of guessed.
 // A page without transactions is reported when it has no text (a scan) or
 // sits between pages with transactions. Cover and summary pages are not.
+// Wrapped descriptions: when every wrapped line ends at the same width, the
+// statement cuts text mid-word ("Pho" / "nePe"), so the pieces join without
+// a space. Ragged line ends mean wrapping between words.
 function resolve(entries, data) {
+  const edges = entries.flatMap((e) => e.pieces?.map((p) => p.after) ?? []);
+  const widest = Math.max(...edges);
+  const glue =
+    edges.length >= 3 && edges.filter((e) => widest - e <= 6).length >= 0.8 * edges.length ? '' : ' ';
   const signs = new Set(entries.map((e) => e.sign));
   const unsignedIsCredit = signs.has('-') && !signs.has('+');
   const pages = entries.filter((e) => e.row).map((e) => e.page);
@@ -155,12 +168,13 @@ function resolve(entries, data) {
     last = Math.max(...pages);
   const valid = [],
     errors = [];
-  for (const { row, where, error, page, blank } of entries) {
+  for (const { row, where, error, page, blank, pieces } of entries) {
     try {
       if (blank === 'text' && (page < first || page > last)) continue;
       if (blank === 'text') throw Error(`Page ${page} · No readable transactions`);
       if (blank === 'none') throw Error(`Page ${page} · No text found. Scanned pages need OCR`);
       if (error) throw Error(error);
+      for (const piece of pieces) row.description += glue + piece.text;
       if (row.type === 'unsigned') {
         if (!unsignedIsCredit) throw Error('Missing debit or credit direction');
         row.type = 'income';
@@ -209,8 +223,9 @@ export async function previewPDF(bytes, data, password = '') {
             last.lines < 3 &&
             line.every((w) => w.x < last.limit);
           if (wrapped) {
-            const words = line.filter((w) => !REFERENCE.test(w.text)).map((w) => w.text);
-            last.row.description += ' ' + words.join(' ');
+            const words = line.filter((w) => !REFERENCE.test(w.text));
+            last.pieces.push({ text: words.map((w) => w.text).join(' '), after: last.right });
+            last.right = Math.max(...words.map((w) => w.right));
             last.y = line[0].y;
             last.lines++;
           } else last = null;

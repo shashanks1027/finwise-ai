@@ -41,7 +41,8 @@ def _lines(page):
             lines.append([])
         lines[-1].append(w)
     for line in lines:
-        yield [(w["text"], (w["x0"] + w["x1"]) / 2, w["top"]) for w in sorted(line, key=lambda w: w["x0"])]
+        yield [(w["text"], (w["x0"] + w["x1"]) / 2, w["top"], w["x1"])
+               for w in sorted(line, key=lambda w: w["x0"])]
 
 
 def _columns(line):
@@ -56,7 +57,7 @@ def _columns(line):
         "category": r"category$",
     }
     return {key: x for key, pattern in patterns.items()
-            for text, x, _ in line if re.match(pattern, text, re.I)}
+            for text, x, *_ in line if re.match(pattern, text, re.I)}
 
 
 def _amount(text):
@@ -70,7 +71,7 @@ def _payment(tokens, header):
         names = [key for key in ("debit", "credit", "balance") if key in header]
         payments, stop = [], None
         for word in tokens:
-            text, x, _ = word
+            text, x, *_ = word
             if x < min(d, c) - abs(d-c)*0.43:
                 continue
             key = min(names, key=lambda name: abs(x-header[name]))
@@ -124,15 +125,16 @@ def _read_pages(doc):
         lines = list(_lines(page))
         last = None  # the transaction whose description may wrap onto the next lines
         for i, line in enumerate(lines, 1):
-            text = " ".join(t for t, _, _ in line)
+            text = " ".join(t for t, *_ in line)
             match = DATE.match(text)
             if not match:
                 columns = _columns(line)
                 wrapped = (columns is None and last and line[0][2] - last["top"] <= 14
-                           and last["lines"] < 3 and all(x < last["limit"] for _, x, _ in line))
+                           and last["lines"] < 3 and all(x < last["limit"] for _, x, *_ in line))
                 if wrapped:
-                    words = [t for t, _, _ in line if not REFERENCE.fullmatch(t)]
-                    last["row"]["description"] += " " + " ".join(words)
+                    words = [w for w in line if not REFERENCE.fullmatch(w[0])]
+                    last["pieces"].append(dict(text=" ".join(w[0] for w in words), after=last["right"]))
+                    last["right"] = max(w[3] for w in words)
                     last["top"], last["lines"] = line[0][2], last["lines"] + 1
                 else:
                     last = None
@@ -155,11 +157,14 @@ def _read_pages(doc):
             desc = cells[:cells.index(stop)]
             while desc and SKIP.fullmatch(desc[-1][0]):
                 desc.pop()
-            row = dict(date=_date(match[0]), description=" ".join(
-                t for t, _, _ in desc if not REFERENCE.fullmatch(t)), amount=amount, type=kind, category=category)
-            entries.append(dict(page=page.page_number, row=row, where=where,
-                                sign=amount[0] if kind != "unsigned" and amount[0] in "+-" else None))
-            last = dict(row=row, top=line[0][2], lines=0, limit=stop[1])
+            desc = [w for w in desc if not REFERENCE.fullmatch(w[0])]
+            row = dict(date=_date(match[0]), description=" ".join(w[0] for w in desc),
+                       amount=amount, type=kind, category=category)
+            entry = dict(page=page.page_number, row=row, where=where, pieces=[],
+                         sign=amount[0] if kind != "unsigned" and amount[0] in "+-" else None)
+            entries.append(entry)
+            last = dict(row=row, top=line[0][2], lines=0, limit=stop[1], pieces=entry["pieces"],
+                        right=max((w[3] for w in desc), default=0))
         if len(entries) == count:
             entries.append(dict(page=page.page_number, blank="text" if lines else "none"))
         page.close()
@@ -174,7 +179,14 @@ def _resolve(entries):
     """Many statements mark only debits with a minus sign. If this one has minus signs and never
     a plus, an unsigned amount is a credit; otherwise it is reported instead of guessed. A page
     without transactions is reported when it has no text (a scan) or sits between pages with
-    transactions. Cover and summary pages are not."""
+    transactions. Cover and summary pages are not.
+
+    Wrapped descriptions: when every wrapped line ends at the same width, the statement cuts
+    text mid-word ("Pho" / "nePe"), so the pieces join without a space. Ragged line ends mean
+    wrapping between words."""
+    edges = [piece["after"] for e in entries for piece in e.get("pieces", [])]
+    widest = max(edges, default=0)
+    glue = "" if len(edges) >= 3 and sum(widest - e <= 6 for e in edges) >= 0.8 * len(edges) else " "
     signs = {e.get("sign") for e in entries}
     unsigned_is_credit = "-" in signs and "+" not in signs
     pages = [e["page"] for e in entries if "row" in e]
@@ -191,6 +203,7 @@ def _resolve(entries):
         elif e["row"]["type"] == "unsigned" and not unsigned_is_credit:
             issues.append(f"{e['where']} · Missing debit or credit direction")
         else:
+            e["row"]["description"] += "".join(glue + piece["text"] for piece in e["pieces"])
             if e["row"]["type"] == "unsigned":
                 e["row"]["type"] = "income"
             rows.append(e["row"])

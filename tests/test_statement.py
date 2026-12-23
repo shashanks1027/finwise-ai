@@ -3,6 +3,9 @@
 from pathlib import Path
 import unittest
 
+import pandas as pd
+
+from ai.categorizer import categorize_missing, train_categorizer
 from ai.statement import read_statement
 from ai.transactions import validate_transactions
 
@@ -30,7 +33,15 @@ class StatementTests(unittest.TestCase):
                          ["2026-12-01", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05"])
         self.assertEqual(valid.amount.tolist(), [0.25, 1500, 420.5, 1000, 215, 99])
         self.assertEqual(valid.type.tolist(), ["income", "income", "expense", "expense", "expense", "income"])
-        self.assertEqual(valid.description.iloc[2], "UPI-Debit-444455556666-Swiggy-YESB0 YESBANK-swiggy@ybl-Food order")
+        # Fixed-width wrapping joins without a space.
+        self.assertEqual(valid.description.iloc[2], "UPI-Debit-444455556666-Swiggy-YESB0YESBANK-swiggy@ybl-Food order")
+
+    def test_rules_before_model(self):
+        df = pd.DataFrame({"description": ["UPI-Debit-1-ME-x@slc-self transfer", "Interest Cr. for 01-Dec-2026",
+                                           "UPI-Credit-2-Rishaan Nair-KKBK0", "Salary Credit - Acme"],
+                           "type": ["expense", "income", "income", "income"], "category": [None] * 4})
+        result = categorize_missing(train_categorizer()["model"], df)
+        self.assertEqual(result.category.tolist(), ["Transfers", "Other Income", "Other Income", "Salary"])
 
     def test_invalid_pdf(self):
         for raw in (b"not a statement", b"%PDF-1.4\ntruncated", b"x" * 5_000_001):

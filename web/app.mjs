@@ -5,6 +5,10 @@ import {
   sum,
   validate,
   predict,
+  suggest,
+  counterparty,
+  dayNumber,
+  dayString,
   previewCSV,
   duplicates,
   forecast,
@@ -68,6 +72,7 @@ let filter = '',
   query = '',
   offset = 0,
   chart = 'bars',
+  scale = null,
   skipLast = false,
   timer,
   pending;
@@ -182,6 +187,7 @@ function overview() {
     )
     .join('')}</div>
     <div class="charts"><section class="panel flow"><div class="panelhead"><h2>Cash flow</h2>
+    <div class="switch">${['day', 'month'].map((v) => `<button class="text" data-action="${v}" aria-pressed="${daily() === (v === 'day')}">${v === 'day' ? 'Day' : 'Month'}</button>`).join('')}</div>
     <div class="switch">${['bars', 'line'].map((v, i) => `<button data-action="${v}" aria-label="${i ? 'Line' : 'Bar'} chart" aria-pressed="${chart === v}">${icon(i ? 'chart-line' : 'rows-3', 17)}</button>`).join('')}</div></div>
     <div class="legend"><span>Income</span><span>Expenses</span></div>${cashflow(series)}</section>
     <section class="panel breakdown"><div class="panelhead"><h2>Spending by category</h2>
@@ -190,10 +196,23 @@ function overview() {
       <a class="link" href="#transactions" data-action="all">View all ${icon('arrow-right', 16)}</a></div>
       ${table(rows.slice(0, 5))}</section>`;
 }
+// Daily by default for one or two months, where monthly bars say little.
+const daily = () => (scale ?? (range[1] - range[0] <= 1 ? 'day' : 'month')) === 'day';
+const day = (s) => dateName(s, { day: 'numeric', month: 'short' });
 function cashflow(series) {
-  const step = Math.ceil(series.length / 12);
   const bars = [];
-  for (let i = 0; i < series.length; i += step) {
+  if (daily()) {
+    const days = rows.map((r) => dayNumber(r.date));
+    const lo = Math.min(...days),
+      hi = Math.max(...days);
+    // shortcut: long periods group days into equal buckets of at most 62 bars.
+    const size = Math.ceil((hi - lo + 1) / 62) || 1;
+    for (let d = lo; d <= hi; d += size)
+      bars.push({ from: dayString(d), to: dayString(Math.min(d + size - 1, hi)), income: 0, expense: 0 });
+    for (const r of rows) bars[Math.floor((dayNumber(r.date) - lo) / size)][r.type] += r.amount;
+  }
+  const step = Math.ceil(series.length / 12);
+  for (let i = 0; !daily() && i < series.length; i += step) {
     const chunk = series.slice(i, i + step);
     bars.push({
       from: chunk[0].id,
@@ -224,12 +243,16 @@ function cashflow(series) {
       )
       .join('')}</svg>`;
   }
+  const every = Math.ceil(bars.length / 10);
+  const title = (b) =>
+    daily() ? (b.from === b.to ? day(b.from) : day(b.from) + ' – ' + day(b.to)) : monthSpan(b.from, b.to);
+  const label = (b, i) => (daily() ? (i % every ? '' : day(b.from)) : month(b.from));
   return `<div class="plot">${axes}${lines}${bars
     .map(
-      (b, i) => `<button class="pair ${chart}" data-action="drill" data-index="${b.from}" data-end="${b.to}"
-    aria-label="${monthSpan(b.from, b.to)}, income ${money(b.income)}, expenses ${money(b.expense)}">
+      (b, i) => `<button class="pair ${chart}" ${daily() ? '' : `data-action="drill" data-index="${b.from}" data-end="${b.to}"`}
+    aria-label="${title(b)}, income ${money(b.income)}, expenses ${money(b.expense)}">
     <i class="income" style="--value:${(b.income * 100) / ceiling}%"></i><i class="expense" style="--value:${(b.expense * 100) / ceiling}%"></i>
-    <span>${month(b.from)}</span><div class="tooltip ${i === 0 ? 'first' : i === bars.length - 1 ? 'last' : ''}">${monthSpan(b.from, b.to)}<br>Income ${money(b.income)}<br>Expenses ${money(b.expense)}</div></button>`,
+    <span>${label(b, i)}</span><div class="tooltip ${i === 0 ? 'first' : i === bars.length - 1 ? 'last' : ''}">${title(b)}<br>Income ${money(b.income)}<br>Expenses ${money(b.expense)}</div></button>`,
     )
     .join('')}</div>`;
 }
@@ -290,6 +313,10 @@ function list() {
 }
 function insights() {
   const months = stats.series.length;
+  const dates = rows.map((r) => dayNumber(r.date));
+  const days = dates.length ? Math.max(...dates) - Math.min(...dates) + 1 : 1;
+  // Under two months of entries, a monthly average is mostly one partial month.
+  const [per, span] = days < 60 ? ['Daily', days] : ['Monthly', months];
   const needs = stats.byCategory.reduce((s, [c, v]) => s + (data.needs.includes(c) ? v : 0), 0);
   const recurring = [
     ...group(
@@ -307,20 +334,16 @@ function insights() {
   const merchants = [
     ...group(
       rows.filter((r) => r.type === 'expense'),
-      (r) =>
-        r.description
-          .replace(/^(upi|imps|pos|neft)[/-]/i, '')
-          .split(/ - |\/|#|@/)[0]
-          .trim(),
+      (r) => counterparty(r.description),
     ).entries(),
   ]
     .sort((a, b) => sum(b[1]) - sum(a[1]))
     .slice(0, 6);
-  const pairs = (title, items) =>
+  const pairs = (title, items, none = 'No matches in this period.') =>
     `<section class="panel"><h2>${title}</h2>${
       items.length
         ? items.map(([k, v]) => `<div class="row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')
-        : empty('No matches in this period.')
+        : empty(none)
     }</section>`;
   return `<div class="grid">${pairs(
     'Spending by category',
@@ -328,19 +351,20 @@ function insights() {
   )}
     ${pairs(
       'Top merchants',
-      merchants.map(([c, g]) => [c, money(sum(g))]),
+      merchants.map(([c, g]) => [c, `${money(sum(g))} · ${g.length}×`]),
     )}
-    ${pairs('Monthly averages', [
-      ['Needs', rounded(needs / months)],
-      ['Other expenses', rounded((stats.expense - needs) / months)],
-      ['Savings', rounded(stats.savings / months)],
+    ${pairs(`${per} averages`, [
+      ['Needs', rounded(needs / span)],
+      ['Other expenses', rounded((stats.expense - needs) / span)],
+      ['Savings', rounded(stats.savings / span)],
       ['Savings rate', stats.income ? ((stats.savings * 100) / stats.income).toFixed(1) + '%' : 'N/A'],
     ])}
     ${pairs(
       'Recurring payments',
       recurring.map((g) => [g[0].description, rounded(median(g.map((r) => r.amount))) + ' × ' + g.length]),
+      months < 3 ? 'Needs at least three months of entries.' : undefined,
     )}</div>
-    <section class="panel"><h2>Unusual spending</h2><p>${state.original ? 'Isolation Forest flags from the full sample ledger.' : 'This tab flags amounts over three times the category median when there are at least five payments.'}</p>
+    <section class="panel"><h2>Unusual spending</h2><p>${state.original ? 'Isolation Forest flags from the full sample ledger.' : 'This tab flags amounts over three times the category median when there are at least five payments. Transfers are not flagged.'}</p>
     ${flags.length ? table(flags.slice(0, 30)) : empty('No flags for this period.')}</section>`;
 }
 function forecastPage() {
@@ -402,7 +426,7 @@ function edit(index) {
       const best = predict(data.classifier, f.description.value)[0];
       f.type.value = data.categories.income.includes(best.category) ? 'income' : 'expense';
     }
-    const best = predict(data.classifier, f.description.value, f.type.value)[0];
+    const best = suggest(data.classifier, f.description.value, f.type.value);
     if (!manual) {
       f.category.innerHTML = options(data.categories[f.type.value], best.category);
       f.category.value = best.category;
@@ -647,6 +671,11 @@ document.addEventListener('click', (event) => {
     case 'drill':
       range = [i, Number(b.dataset.end)];
       skipLast = false;
+      render();
+      break;
+    case 'day':
+    case 'month':
+      scale = k;
       render();
       break;
     case 'line':

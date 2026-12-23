@@ -56,7 +56,12 @@ test('read minus-signed debits, unsigned credits and wrapped descriptions', asyn
       ['2026-12-05', 'income', 99],
     ],
   );
-  assert.equal(valid[2].description, 'UPI-Debit-444455556666-Swiggy-YESB0 YESBANK-swiggy@ybl-Food order');
+  // Fixed-width wrapping joins without a space.
+  assert.equal(valid[2].description, 'UPI-Debit-444455556666-Swiggy-YESB0YESBANK-swiggy@ybl-Food order');
+  assert.deepEqual(
+    valid.map((r) => r.category),
+    ['Other Income', 'Other Income', 'Food & Dining', 'Transfers', 'Transport', 'Other Income'],
+  );
 });
 
 test('unreadable files do not yield transactions', async () => {
